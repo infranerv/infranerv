@@ -15,5 +15,6 @@ anyhow.workspace = true
 clap.workspace = true
 infranerv-doctor = { version = "0.1.0", path = "../infranerv-doctor" }
 infranerv-protocol = { version = "0.1.0", path = "../infranerv-protocol" }
+infranerv-sensor = { version = "0.1.0", path = "../infranerv-sensor" }
 serde.workspace = true
 serde_json.workspace = true

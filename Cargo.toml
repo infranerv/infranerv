@@ -3,7 +3,12 @@ resolver = "3"
 members = [
     "crates/infranerv-protocol",
     "crates/infranerv-doctor",
+    "crates/infranerv-ebpf-common",
+    "crates/infranerv-sensor",
     "crates/infranerv-cli",
+]
+exclude = [
+    "crates/infranerv-ebpf",
 ]
 
 [workspace.package]
@@ -14,6 +19,7 @@ repository = "https://github.com/infranerv/infranerv"
 
 [workspace.dependencies]
 anyhow = "1.0"
+aya = "0.16.0"
 clap = { version = "4.5", features = ["derive"] }
 hex = "0.4"
 libc = "0.2"

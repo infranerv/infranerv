@@ -1,0 +1,36 @@
+[package]
+name = "infranerv-ebpf"
+version = "0.1.0"
+edition = "2021"
+license = "GPL-2.0-only OR BSD-2-Clause"
+description = "InfraNerv kernel-space aya eBPF tracepoint probes (exec, openat/openat2, connect)."
+
+[workspace]
+
+[dependencies]
+aya-ebpf = "0.3.0"
+infranerv-ebpf-common = { version = "0.1.0", path = "../infranerv-ebpf-common" }
+
+[[bin]]
+name = "infranerv-ebpf"
+path = "src/main.rs"
+
+[profile.dev]
+opt-level = 3
+debug = false
+debug-assertions = false
+overflow-checks = false
+lto = true
+panic = "abort"
+incremental = false
+codegen-units = 1
+
+[profile.release]
+lto = true
+debug = false
+debug-assertions = false
+overflow-checks = false
+panic = "abort"
+incremental = false
+codegen-units = 1
+opt-level = 3

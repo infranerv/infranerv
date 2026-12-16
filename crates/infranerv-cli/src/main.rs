@@ -2,11 +2,12 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use infranerv_doctor::{CoverageTier, run_diagnostics};
 use infranerv_protocol::canonical::admit_and_canonicalize_raw;
 use infranerv_protocol::{EventEnvelope, SCHEMA_EVENT_V1};
+use infranerv_sensor::{ProbeConfig, run_probe};
 use serde::Serialize;
 
 #[derive(Parser)]
@@ -25,6 +26,27 @@ enum Commands {
     /// Probe host kernel, BTF, cgroup v2, BPF ringbuf, Landlock ABI, and local agent configs.
     Doctor {
         /// Output deterministic JSON instead of a human-readable table.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stream kernel-verified exec, openat/openat2, and connect events via aya eBPF.
+    Probe {
+        /// Path to the compiled infranerv-ebpf ELF object.
+        #[arg(
+            long,
+            default_value = "target/bpfel-unknown-none/release/infranerv-ebpf"
+        )]
+        ebpf_object: PathBuf,
+        /// Trace all cgroups (opt-in smoke test; default fails closed to --cgroup-id).
+        #[arg(long)]
+        all_cgroups: bool,
+        /// Specific cgroup v2 inode ID(s) to trace.
+        #[arg(long = "cgroup-id")]
+        cgroup_ids: Vec<u64>,
+        /// Stop after emitting N events (0 = stream continuously).
+        #[arg(long, default_value_t = 25)]
+        max_events: usize,
+        /// Output redacted infranerv.event/1 envelopes as NDJSON.
         #[arg(long)]
         json: bool,
     },
@@ -79,6 +101,45 @@ fn try_main() -> Result<ExitCode> {
             } else {
                 print_doctor_table(&report);
             }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Probe {
+            ebpf_object,
+            all_cgroups,
+            cgroup_ids,
+            max_events,
+            json,
+        } => {
+            if !all_cgroups && cgroup_ids.is_empty() {
+                bail!(
+                    "no filter specified (fail-closed): pass --cgroup-id <ID> or explicit --all-cgroups for smoke testing"
+                );
+            }
+            let cfg = ProbeConfig {
+                ebpf_object,
+                all_cgroups,
+                cgroup_ids,
+                max_events,
+                ignore_self_pid: true,
+            };
+            let count = run_probe(&cfg, |redacted| {
+                let ev = redacted.as_event();
+                if json {
+                    if let Ok(line) = serde_json::to_string(ev) {
+                        println!("{line}");
+                    }
+                } else {
+                    let pid = ev.proc.as_ref().map(|p| p.pid).unwrap_or(0);
+                    let digest = ev.digest_hex().unwrap_or_default();
+                    let short = &digest[..digest.len().min(12)];
+                    println!(
+                        "[{:>4}] {:<12} grade=kernel-verified pid={:<6} sha256={}.. payload={}",
+                        ev.seq, ev.kind, pid, short, ev.payload
+                    );
+                }
+            })
+            .context("eBPF probe failed")?;
+            eprintln!("captured {count} kernel-verified events");
             Ok(ExitCode::SUCCESS)
         }
         Commands::Version { json } => {
