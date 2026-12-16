@@ -4,12 +4,13 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Userspace aya eBPF loader and ring-buffer bridge emitting kernel-verified infranerv.event/1 envelopes."
+description = "Userspace aya eBPF loader, ring-buffer bridge, and pipe-ordered cgroup v2 tracer."
 
 [dependencies]
 aya.workspace = true
 infranerv-ebpf-common = { version = "0.1.0", path = "../infranerv-ebpf-common" }
 infranerv-protocol = { version = "0.1.0", path = "../infranerv-protocol" }
+libc.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 ulid.workspace = true

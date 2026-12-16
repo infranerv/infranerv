@@ -1,4 +1,5 @@
-use std::fs;
+use std::fs::{self, File};
+use std::io::{self, BufWriter, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -6,7 +7,9 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use infranerv_doctor::{CoverageTier, run_diagnostics};
 use infranerv_protocol::canonical::admit_and_canonicalize_raw;
+use infranerv_protocol::redact::RedactedEvent;
 use infranerv_protocol::{EventEnvelope, SCHEMA_EVENT_V1};
+use infranerv_sensor::trace::{TraceConfig, run_trace};
 use infranerv_sensor::{ProbeConfig, run_probe};
 use serde::Serialize;
 
@@ -49,6 +52,30 @@ enum Commands {
         /// Output redacted infranerv.event/1 envelopes as NDJSON.
         #[arg(long)]
         json: bool,
+    },
+    /// Launch a command inside a fresh leaf cgroup v2 with pipe-ordered eBPF tracing.
+    Trace {
+        /// Path to the compiled infranerv-ebpf ELF object.
+        #[arg(
+            long,
+            default_value = "target/bpfel-unknown-none/release/infranerv-ebpf"
+        )]
+        ebpf_object: PathBuf,
+        /// Write redacted infranerv.event/1 NDJSON events to this file.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Emit NDJSON to stdout when --output is not specified (child stdout routes to stderr).
+        #[arg(long)]
+        json: bool,
+        /// Milliseconds to keep draining ringbuf after the root command exits.
+        #[arg(long, default_value_t = 120)]
+        settle_ms: u64,
+        /// Kill lingering processes in the session cgroup via cgroup.kill after root exits.
+        #[arg(long)]
+        kill_on_exit: bool,
+        /// Command and arguments to trace.
+        #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
+        command: Vec<String>,
     },
     /// Print build, schema, and license metadata.
     Version {
@@ -121,26 +148,78 @@ fn try_main() -> Result<ExitCode> {
                 cgroup_ids,
                 max_events,
                 ignore_self_pid: true,
+                session_id: None,
             };
+            let stdout = io::stdout();
             let count = run_probe(&cfg, |redacted| {
-                let ev = redacted.as_event();
-                if json {
-                    if let Ok(line) = serde_json::to_string(ev) {
-                        println!("{line}");
-                    }
-                } else {
-                    let pid = ev.proc.as_ref().map(|p| p.pid).unwrap_or(0);
-                    let digest = ev.digest_hex().unwrap_or_default();
-                    let short = &digest[..digest.len().min(12)];
-                    println!(
-                        "[{:>4}] {:<12} grade=kernel-verified pid={:<6} sha256={}.. payload={}",
-                        ev.seq, ev.kind, pid, short, ev.payload
-                    );
-                }
+                write_event_line(&mut stdout.lock(), redacted, json)
             })
             .context("eBPF probe failed")?;
             eprintln!("captured {count} kernel-verified events");
             Ok(ExitCode::SUCCESS)
+        }
+        Commands::Trace {
+            ebpf_object,
+            output,
+            json,
+            settle_ms,
+            kill_on_exit,
+            command,
+        } => {
+            let mut file_writer = match &output {
+                Some(path) => {
+                    let file = File::create(path).with_context(|| {
+                        format!("failed to create event output '{}'", path.display())
+                    })?;
+                    Some(BufWriter::new(file))
+                }
+                None => None,
+            };
+            let stdout = io::stdout();
+            let cfg = TraceConfig {
+                ebpf_object,
+                command,
+                settle_ms,
+                kill_on_exit,
+                child_stdout_to_stderr: output.is_none() && json,
+            };
+
+            let summary = run_trace(&cfg, |redacted| {
+                if let Some(writer) = file_writer.as_mut() {
+                    write_event_line(writer, redacted, true)
+                } else {
+                    write_event_line(&mut stdout.lock(), redacted, json)
+                }
+            })
+            .context("trace session failed")?;
+
+            if let Some(mut writer) = file_writer {
+                writer.flush().context("failed to flush trace output")?;
+            }
+
+            let counts = summary
+                .by_kind
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            eprintln!(
+                "trace complete: session={} cgroup_id={} root_pid={} exit={} events={} ({counts})",
+                summary.session_id,
+                summary.cgroup_id,
+                summary.root_pid,
+                summary.exit_code,
+                summary.events_captured
+            );
+            if let Some(path) = output {
+                eprintln!("events written to: {}", path.display());
+            }
+            if let Some(warn) = summary.cleanup_warning {
+                eprintln!("warning: {warn}");
+            }
+
+            let code = u8::try_from(summary.exit_code.clamp(0, 255)).unwrap_or(1);
+            Ok(ExitCode::from(code))
         }
         Commands::Version { json } => {
             let info = VersionInfo {
@@ -177,6 +256,26 @@ fn try_main() -> Result<ExitCode> {
             }
         },
     }
+}
+
+fn write_event_line(out: &mut impl Write, redacted: &RedactedEvent, json: bool) -> bool {
+    let ev = redacted.as_event();
+    let res = if json {
+        match serde_json::to_string(ev) {
+            Ok(line) => writeln!(out, "{line}").and_then(|()| out.flush()),
+            Err(_) => return true,
+        }
+    } else {
+        let pid = ev.proc.as_ref().map(|p| p.pid).unwrap_or(0);
+        let digest = ev.digest_hex().unwrap_or_default();
+        let short = &digest[..digest.len().min(12)];
+        writeln!(
+            out,
+            "[{:>4}] {:<12} grade=kernel-verified pid={:<6} sha256={}.. payload={}",
+            ev.seq, ev.kind, pid, short, ev.payload
+        )
+    };
+    res.is_ok()
 }
 
 fn print_doctor_table(report: &infranerv_doctor::DoctorReport) {

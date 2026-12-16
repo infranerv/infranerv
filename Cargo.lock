@@ -369,6 +369,7 @@ dependencies = [
  "aya",
  "infranerv-ebpf-common",
  "infranerv-protocol",
+ "libc",
  "serde_json",
  "thiserror",
  "ulid",

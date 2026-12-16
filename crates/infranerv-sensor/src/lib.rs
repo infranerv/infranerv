@@ -1,3 +1,5 @@
+pub mod trace;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::net::{Ipv4Addr, Ipv6Addr};
@@ -46,6 +48,8 @@ pub enum SensorError {
     },
     #[error("protocol error: {0}")]
     Protocol(#[from] infranerv_protocol::ProtocolError),
+    #[error("session callback error: {0}")]
+    Callback(String),
 }
 
 pub struct ProbeConfig {
@@ -54,12 +58,30 @@ pub struct ProbeConfig {
     pub cgroup_ids: Vec<u64>,
     pub max_events: usize,
     pub ignore_self_pid: bool,
+    pub session_id: Option<Ulid>,
 }
 
-/// Loads the InfraNerv eBPF tracepoints and streams redacted `kernel-verified` events.
+/// Loads and attaches the InfraNerv eBPF tracepoints and streams redacted `kernel-verified` events.
 pub fn run_probe<F>(cfg: &ProbeConfig, mut on_event: F) -> Result<usize, SensorError>
 where
-    F: FnMut(&RedactedEvent),
+    F: FnMut(&RedactedEvent) -> bool,
+{
+    run_probe_session(cfg, || Ok(()), |ev| on_event(ev), || false)
+}
+
+/// Attaches probes and configures filters first, invokes `on_ready`, then drains the ring buffer
+/// until `max_events` is reached, `on_event` returns `false`, or `should_stop` returns `true`
+/// while no buffered events remain.
+pub fn run_probe_session<R, F, S>(
+    cfg: &ProbeConfig,
+    on_ready: R,
+    mut on_event: F,
+    mut should_stop: S,
+) -> Result<usize, SensorError>
+where
+    R: FnOnce() -> Result<(), SensorError>,
+    F: FnMut(&RedactedEvent) -> bool,
+    S: FnMut() -> bool,
 {
     let mut ebpf = Ebpf::load_file(&cfg.ebpf_object).map_err(|source| SensorError::LoadObject {
         path: cfg.ebpf_object.display().to_string(),
@@ -152,7 +174,9 @@ where
         source: Box::new(source),
     })?;
 
-    let session_id = Ulid::generate();
+    on_ready()?;
+
+    let session_id = cfg.session_id.unwrap_or_else(Ulid::generate);
     let host_id = read_host_id();
     let mut seq: u64 = 0;
     let mut emitted: usize = 0;
@@ -169,16 +193,21 @@ where
             seq = seq.saturating_add(1);
             let envelope = raw_to_envelope(&raw, session_id, &host_id, seq);
             let redacted = envelope.finalize(&BaselineRedactor)?;
-            on_event(&redacted);
             emitted += 1;
             saw_event = true;
 
+            if !on_event(&redacted) {
+                return Ok(emitted);
+            }
             if cfg.max_events > 0 && emitted >= cfg.max_events {
                 return Ok(emitted);
             }
         }
         if !saw_event {
-            std::thread::sleep(Duration::from_millis(5));
+            if should_stop() {
+                return Ok(emitted);
+            }
+            std::thread::sleep(Duration::from_millis(2));
         }
     }
 }
