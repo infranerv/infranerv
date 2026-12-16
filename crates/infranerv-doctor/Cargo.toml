@@ -1,0 +1,12 @@
+[package]
+name = "infranerv-doctor"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Honest host kernel, BTF, cgroup v2, BPF ringbuf, Landlock, and agent discovery probes."
+
+[dependencies]
+libc.workspace = true
+nix.workspace = true
+serde.workspace = true
