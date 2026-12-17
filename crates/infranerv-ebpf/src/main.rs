@@ -61,6 +61,7 @@ pub fn sched_process_exec(ctx: TracePointContext) -> u32 {
     0
 }
 
+#[inline(always)]
 fn try_sched_process_exec(ctx: TracePointContext) -> Result<(), i64> {
     let pid_tgid = bpf_get_current_pid_tgid();
     let pid = (pid_tgid >> 32) as u32;
@@ -103,19 +104,27 @@ fn try_sched_process_exec(ctx: TracePointContext) -> Result<(), i64> {
     Ok(())
 }
 
-#[tracepoint(category = "syscalls", name = "sys_enter_openat")]
-pub fn sys_enter_openat(ctx: TracePointContext) -> u32 {
-    let _ = try_openat(ctx, false);
+const SYS_OPENAT: i64 = 257;
+const SYS_OPENAT2: i64 = 437;
+
+#[tracepoint(category = "raw_syscalls", name = "sys_enter")]
+pub fn sys_enter(ctx: TracePointContext) -> u32 {
+    let _ = try_sys_enter_open(ctx);
     0
 }
 
-#[tracepoint(category = "syscalls", name = "sys_enter_openat2")]
-pub fn sys_enter_openat2(ctx: TracePointContext) -> u32 {
-    let _ = try_openat(ctx, true);
-    0
-}
+#[inline(always)]
+fn try_sys_enter_open(ctx: TracePointContext) -> Result<(), i64> {
+    // raw_syscalls/sys_enter format: long id @ 8, unsigned long args[6] @ 16
+    let nr = unsafe { ctx.read_at::<i64>(8)? };
+    let is_openat2 = if nr == SYS_OPENAT {
+        false
+    } else if nr == SYS_OPENAT2 {
+        true
+    } else {
+        return Ok(());
+    };
 
-fn try_openat(ctx: TracePointContext, is_openat2: bool) -> Result<(), i64> {
     let pid_tgid = bpf_get_current_pid_tgid();
     let pid = (pid_tgid >> 32) as u32;
     let tid = pid_tgid as u32;
@@ -124,19 +133,18 @@ fn try_openat(ctx: TracePointContext, is_openat2: bool) -> Result<(), i64> {
         return Ok(());
     }
 
-    // Kernel 7.0 format: dfd @ 16, filename @ 24, flags (or how*) @ 32, mode (or usize) @ 40
     let dfd = unsafe { ctx.read_at::<u64>(16)? } as i32;
     let filename_ptr = unsafe { ctx.read_at::<u64>(24)? } as *const u8;
-    let arg3 = unsafe { ctx.read_at::<u64>(32)? };
+    let arg2 = unsafe { ctx.read_at::<u64>(32)? };
     let flags = if is_openat2 {
-        let usize_arg = unsafe { ctx.read_at::<u64>(40)? };
-        if arg3 != 0 && usize_arg >= 8 {
-            unsafe { bpf_probe_read_user(arg3 as *const u64).unwrap_or(0) }
+        let how_size = unsafe { ctx.read_at::<u64>(40)? };
+        if arg2 != 0 && how_size >= 8 {
+            unsafe { bpf_probe_read_user(arg2 as *const u64).unwrap_or(0) }
         } else {
             0
         }
     } else {
-        arg3
+        arg2
     };
 
     let Some(mut entry) = EVENTS.reserve::<RawEbpfEvent>(0) else {
@@ -173,6 +181,7 @@ pub fn sys_enter_connect(ctx: TracePointContext) -> u32 {
     0
 }
 
+#[inline(always)]
 fn try_connect(ctx: TracePointContext) -> Result<(), i64> {
     let pid_tgid = bpf_get_current_pid_tgid();
     let pid = (pid_tgid >> 32) as u32;
