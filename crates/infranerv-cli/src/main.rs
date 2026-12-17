@@ -340,7 +340,7 @@ fn run_mcp_wrap(
     };
 
     let emitter = Arc::new(Mutex::new(SessionEmitter::new(
-        Ulid::new(),
+        Ulid::generate(),
         PolicyRules {
             canary_paths: canaries,
             denied_hosts,
@@ -377,7 +377,6 @@ fn run_mcp_wrap(
     });
 
     let stdin = io::stdin();
-    let mut line = String::new();
     for res in stdin.lock().lines() {
         let l = res?;
         if l.trim().is_empty() {
@@ -396,7 +395,6 @@ fn run_mcp_wrap(
         }
         writeln!(child_stdin, "{l}")?;
         child_stdin.flush()?;
-        line.clear();
     }
     drop(child_stdin);
 
@@ -430,7 +428,7 @@ fn run_hook(
 ) -> Result<ExitCode> {
     let raw_input = io::read_to_string(io::stdin()).context("failed reading hook payload")?;
     let mut emitter = SessionEmitter::new(
-        Ulid::new(),
+        Ulid::generate(),
         PolicyRules {
             canary_paths: canaries,
             denied_hosts,

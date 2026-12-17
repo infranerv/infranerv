@@ -222,7 +222,7 @@ impl SessionEmitter {
         let now_secs = (now_ns / 1_000_000_000) as u64;
         EventEnvelope {
             schema: SCHEMA_EVENT_V1.to_string(),
-            event_id: Ulid::new(),
+            event_id: Ulid::generate(),
             session_id: self.session_id,
             host_id: self.host_id.clone(),
             seq: self.seq,
@@ -318,7 +318,7 @@ mod tests {
     #[test]
     fn mcp_tool_call_detects_canary_and_redacts_secrets() {
         let mut emitter = SessionEmitter::new(
-            Ulid::new(),
+            Ulid::generate(),
             PolicyRules {
                 canary_paths: vec!["/tmp/infranerv-canary.token".into()],
                 denied_hosts: vec!["127.0.0.1".into()],

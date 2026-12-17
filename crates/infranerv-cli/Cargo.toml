@@ -11,7 +11,7 @@ name = "infranerv"
 path = "src/main.rs"
 
 [dependencies]
-ulid = "1"
+ulid.workspace = true
 anyhow.workspace = true
 clap.workspace = true
 infranerv-doctor = { version = "0.1.0", path = "../infranerv-doctor" }
