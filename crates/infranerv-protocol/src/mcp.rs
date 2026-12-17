@@ -63,6 +63,16 @@ impl SessionEmitter {
         direction: &str,
         raw_line: &str,
     ) -> Result<(Option<RedactedEvent>, Vec<PolicyFinding>), ProtocolError> {
+        self.record_mcp_frame_at(direction, raw_line, wall_time_ns(), false)
+    }
+
+    pub fn record_mcp_frame_at(
+        &mut self,
+        direction: &str,
+        raw_line: &str,
+        mono_ns: u64,
+        block_on_violation: bool,
+    ) -> Result<(Option<RedactedEvent>, Vec<PolicyFinding>), ProtocolError> {
         let parsed: Value = match serde_json::from_str(raw_line) {
             Ok(v) => v,
             Err(_) => {
@@ -74,6 +84,7 @@ impl SessionEmitter {
                         "direction": direction,
                         "raw_preview": raw_line.chars().take(256).collect::<String>()
                     }),
+                    mono_ns,
                 );
                 return Ok((Some(env.finalize(&BaselineRedactor)?), Vec::new()));
             }
@@ -111,7 +122,8 @@ impl SessionEmitter {
                     .pointer("/params/arguments")
                     .cloned()
                     .unwrap_or_else(|| json!({}));
-                let findings = evaluate_value_policy(&args, &self.policy);
+                let findings = evaluate_value_policy(&args, &self.policy, block_on_violation);
+                let blocked = block_on_violation && !findings.is_empty();
                 let kind = if findings.is_empty() {
                     "mcp.tool_call"
                 } else {
@@ -124,6 +136,7 @@ impl SessionEmitter {
                         "rpc_id": id,
                         "tool": tool_name,
                         "arguments": args,
+                        "blocked": blocked,
                         "policy_findings": findings
                     }),
                     findings,
@@ -141,19 +154,30 @@ impl SessionEmitter {
             ),
             None if parsed.get("result").is_some() || parsed.get("error").is_some() => {
                 let is_error = parsed.get("error").is_some();
+                let findings = if let Some(res) = parsed.get("result") {
+                    evaluate_value_policy(res, &self.policy, block_on_violation)
+                } else {
+                    Vec::new()
+                };
+                let blocked = block_on_violation && !findings.is_empty();
+                let kind = if !findings.is_empty() {
+                    "mcp.policy_violation"
+                } else if is_error {
+                    "mcp.error_response"
+                } else {
+                    "mcp.response"
+                };
                 (
-                    if is_error {
-                        "mcp.error_response"
-                    } else {
-                        "mcp.response"
-                    },
+                    kind,
                     json!({
                         "direction": direction,
                         "rpc_id": id,
                         "is_error": is_error,
-                        "has_result": parsed.get("result").is_some()
+                        "has_result": parsed.get("result").is_some(),
+                        "blocked": blocked,
+                        "policy_findings": findings
                     }),
-                    Vec::new(),
+                    findings,
                 )
             }
             None => (
@@ -167,7 +191,7 @@ impl SessionEmitter {
         };
 
         self.seq = self.seq.saturating_add(1);
-        let env = self.base_envelope(EventSource::McpWrap, kind, payload);
+        let env = self.base_envelope(EventSource::McpWrap, kind, payload, mono_ns);
         Ok((Some(env.finalize(&BaselineRedactor)?), findings))
     }
 
@@ -175,6 +199,16 @@ impl SessionEmitter {
         &mut self,
         hook_source: &str,
         raw_json: &str,
+    ) -> Result<(RedactedEvent, Vec<PolicyFinding>), ProtocolError> {
+        self.record_hook_at(hook_source, raw_json, wall_time_ns(), false)
+    }
+
+    pub fn record_hook_at(
+        &mut self,
+        hook_source: &str,
+        raw_json: &str,
+        mono_ns: u64,
+        block_on_violation: bool,
     ) -> Result<(RedactedEvent, Vec<PolicyFinding>), ProtocolError> {
         let parsed: Value = serde_json::from_str(raw_json).unwrap_or_else(|_| {
             json!({
@@ -192,7 +226,8 @@ impl SessionEmitter {
             .and_then(Value::as_str)
             .unwrap_or("tool_invocation");
 
-        let findings = evaluate_value_policy(&parsed, &self.policy);
+        let findings = evaluate_value_policy(&parsed, &self.policy, block_on_violation);
+        let blocked = block_on_violation && !findings.is_empty();
         let kind = if findings.is_empty() {
             "hook.tool_event"
         } else {
@@ -208,25 +243,32 @@ impl SessionEmitter {
                 "hook_event": hook_event,
                 "tool": tool,
                 "input": parsed,
+                "blocked": blocked,
                 "policy_findings": findings
             }),
+            mono_ns,
         );
         Ok((env.finalize(&BaselineRedactor)?, findings))
     }
 
-    fn base_envelope(&self, source: EventSource, kind: &str, payload: Value) -> EventEnvelope {
-        let now_ns = SystemTime::now()
+    fn base_envelope(
+        &self,
+        source: EventSource,
+        kind: &str,
+        payload: Value,
+        mono_ns: u64,
+    ) -> EventEnvelope {
+        let now_secs = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
+            .map(|d| d.as_secs())
             .unwrap_or(0);
-        let now_secs = (now_ns / 1_000_000_000) as u64;
         EventEnvelope {
             schema: SCHEMA_EVENT_V1.to_string(),
             event_id: Ulid::generate(),
             session_id: self.session_id,
             host_id: self.host_id.clone(),
             seq: self.seq,
-            t_mono_ns: now_ns.to_string(),
+            t_mono_ns: mono_ns.to_string(),
             t_wall: format_rfc3339_utc(now_secs),
             source,
             grade: EvidenceGrade::Declared,
@@ -248,7 +290,19 @@ impl SessionEmitter {
     }
 }
 
-fn evaluate_value_policy(val: &Value, policy: &PolicyRules) -> Vec<PolicyFinding> {
+fn wall_time_ns() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn evaluate_value_policy(
+    val: &Value,
+    policy: &PolicyRules,
+    block_on_violation: bool,
+) -> Vec<PolicyFinding> {
+    let action = if block_on_violation { "block" } else { "alert" };
     let mut out = Vec::new();
     collect_strings(val, &mut |s| {
         for canary in &policy.canary_paths {
@@ -256,7 +310,7 @@ fn evaluate_value_policy(val: &Value, policy: &PolicyRules) -> Vec<PolicyFinding
                 out.push(PolicyFinding {
                     rule: "canary_path_access".to_string(),
                     target: canary.clone(),
-                    action: "alert".to_string(),
+                    action: action.to_string(),
                 });
             }
         }
@@ -265,7 +319,7 @@ fn evaluate_value_policy(val: &Value, policy: &PolicyRules) -> Vec<PolicyFinding
                 out.push(PolicyFinding {
                     rule: "denied_egress_host".to_string(),
                     target: host.clone(),
-                    action: "alert".to_string(),
+                    action: action.to_string(),
                 });
             }
         }
@@ -273,7 +327,7 @@ fn evaluate_value_policy(val: &Value, policy: &PolicyRules) -> Vec<PolicyFinding
     out
 }
 
-fn collect_strings<F: FnMut(&str)>(val: &Value, visit: &mut F) {
+pub(crate) fn collect_strings<F: FnMut(&str)>(val: &Value, visit: &mut F) {
     match val {
         Value::String(s) => visit(s),
         Value::Array(arr) => {
@@ -290,7 +344,7 @@ fn collect_strings<F: FnMut(&str)>(val: &Value, visit: &mut F) {
     }
 }
 
-fn format_rfc3339_utc(epoch_secs: u64) -> String {
+pub(crate) fn format_rfc3339_utc(epoch_secs: u64) -> String {
     let days = (epoch_secs / 86_400) as i64;
     let secs_of_day = epoch_secs % 86_400;
     let hour = secs_of_day / 3_600;
@@ -338,12 +392,17 @@ mod tests {
         })
         .to_string();
 
-        let (ev_opt, findings) = emitter.record_mcp_frame("client->server", &frame).unwrap();
+        let (ev_opt, findings) = emitter
+            .record_mcp_frame_at("client->server", &frame, 42_000, true)
+            .unwrap();
         assert_eq!(findings.len(), 1);
         assert_eq!(findings[0].rule, "canary_path_access");
+        assert_eq!(findings[0].action, "block");
         let redacted = ev_opt.unwrap();
         assert_eq!(redacted.as_event().grade, EvidenceGrade::Declared);
         assert_eq!(redacted.as_event().kind, "mcp.policy_violation");
+        assert_eq!(redacted.as_event().t_mono_ns, "42000");
+        assert_eq!(redacted.as_event().payload["blocked"], true);
         assert!(!redacted.as_event().redactions.is_empty());
     }
 }

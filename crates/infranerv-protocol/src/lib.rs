@@ -311,3 +311,5 @@ mod tests {
 }
 
 pub mod mcp;
+
+pub mod correlate;

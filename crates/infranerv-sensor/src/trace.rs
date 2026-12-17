@@ -44,6 +44,7 @@ pub struct TraceConfig {
     pub settle_ms: u64,
     pub kill_on_exit: bool,
     pub child_stdout_to_stderr: bool,
+    pub session_id: Option<Ulid>,
 }
 
 #[derive(Debug)]
@@ -145,7 +146,7 @@ where
         return Err(TraceError::EmptyCommand);
     }
 
-    let session_id = Ulid::generate();
+    let session_id = cfg.session_id.unwrap_or_else(Ulid::generate);
     let (mut cg_guard, cgroup_id) = CgroupGuard::create(session_id)?;
     let cg_path = cg_guard.path.clone();
     let settle = Duration::from_millis(cfg.settle_ms);
@@ -169,7 +170,8 @@ where
     let events_captured = run_probe_session(
         &probe_cfg,
         || {
-            let (child_pid, go_wr, err_rd) = spawn_gated_child(command, stdout_to_stderr)?;
+            let (child_pid, go_wr, err_rd) =
+                spawn_gated_child(command, session_id, stdout_to_stderr)?;
             root_pid = u32::try_from(child_pid).unwrap_or(0);
 
             let procs_path = cg_path.join("cgroup.procs");
@@ -200,7 +202,7 @@ where
                 Ok(Some(errno)) => {
                     let _ = wait_child(child_pid, false);
                     return Err(SensorError::Callback(format!(
-                        "execv '{}' failed: {}",
+                        "execve '{}' failed: {}",
                         command[0],
                         io::Error::from_raw_os_error(errno)
                     )));
@@ -283,6 +285,7 @@ where
 
 fn spawn_gated_child(
     command: &[String],
+    session_id: Ulid,
     stdout_to_stderr: bool,
 ) -> Result<(libc::pid_t, OwnedFd, OwnedFd), SensorError> {
     let exe_path = resolve_executable(&command[0])
@@ -299,6 +302,27 @@ fn spawn_gated_child(
     }
     let mut arg_ptrs: Vec<*const libc::c_char> = c_args.iter().map(|s| s.as_ptr()).collect();
     arg_ptrs.push(std::ptr::null());
+
+    // Build envp in the parent before fork() so the child stays async-signal-safe.
+    let mut c_env: Vec<CString> = Vec::new();
+    for (k, v) in std::env::vars_os() {
+        if k.as_bytes() == b"INFRANERV_SESSION_ID" {
+            continue;
+        }
+        let mut entry = Vec::with_capacity(k.as_bytes().len() + 1 + v.as_bytes().len());
+        entry.extend_from_slice(k.as_bytes());
+        entry.push(b'=');
+        entry.extend_from_slice(v.as_bytes());
+        if let Ok(cstr) = CString::new(entry) {
+            c_env.push(cstr);
+        }
+    }
+    c_env.push(
+        CString::new(format!("INFRANERV_SESSION_ID={session_id}"))
+            .map_err(|_| SensorError::Callback("session_id contains NUL byte".into()))?,
+    );
+    let mut env_ptrs: Vec<*const libc::c_char> = c_env.iter().map(|s| s.as_ptr()).collect();
+    env_ptrs.push(std::ptr::null());
 
     let (go_rd, go_wr) = create_pipe_cloexec()
         .map_err(|e| SensorError::Callback(format!("pipe2 (go) failed: {e}")))?;
@@ -326,7 +350,15 @@ fn spawn_gated_child(
     }
     if pid == 0 {
         // SAFETY: Freshly forked child owns `pipes.go_rd` and `pipes.err_wr` and never returns.
-        unsafe { child_entry(c_exe.as_ptr(), arg_ptrs.as_ptr(), pipes, stdout_to_stderr) };
+        unsafe {
+            child_entry(
+                c_exe.as_ptr(),
+                arg_ptrs.as_ptr(),
+                env_ptrs.as_ptr(),
+                pipes,
+                stdout_to_stderr,
+            )
+        };
     }
 
     drop(go_rd);
@@ -337,6 +369,7 @@ fn spawn_gated_child(
 unsafe fn child_entry(
     exe: *const libc::c_char,
     argv: *const *const libc::c_char,
+    envp: *const *const libc::c_char,
     pipes: ChildPipes,
     stdout_to_stderr: bool,
 ) -> ! {
@@ -366,7 +399,7 @@ unsafe fn child_entry(
         }
         libc::close(pipes.go_rd);
 
-        libc::execv(exe, argv);
+        libc::execve(exe, argv, envp);
 
         let errno = *libc::__errno_location();
         let buf = errno.to_ne_bytes();

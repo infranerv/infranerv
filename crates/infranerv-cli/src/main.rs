@@ -9,12 +9,14 @@ use anyhow::{Context, Result, bail};
 use clap::{Parser, Subcommand};
 use infranerv_doctor::{CoverageTier, run_diagnostics};
 use infranerv_protocol::canonical::admit_and_canonicalize_raw;
-use infranerv_protocol::mcp::{PolicyRules, SessionEmitter};
+use infranerv_protocol::correlate::{CorrelateConfig, correlate_ndjson};
+use infranerv_protocol::mcp::{PolicyFinding, PolicyRules, SessionEmitter};
 use infranerv_protocol::redact::RedactedEvent;
 use infranerv_protocol::{EventEnvelope, SCHEMA_EVENT_V1};
 use infranerv_sensor::trace::{TraceConfig, run_trace};
 use infranerv_sensor::{ProbeConfig, run_probe};
 use serde::Serialize;
+use serde_json::{Value, json};
 use ulid::Ulid;
 
 #[derive(Parser)]
@@ -65,6 +67,9 @@ enum Commands {
             default_value = "target/bpfel-unknown-none/release/infranerv-ebpf"
         )]
         ebpf_object: PathBuf,
+        /// Explicit ULID session ID (otherwise reads INFRANERV_SESSION_ID or generates one).
+        #[arg(long)]
+        session_id: Option<String>,
         /// Write redacted infranerv.event/1 NDJSON events to this file.
         #[arg(short, long)]
         output: Option<PathBuf>,
@@ -83,16 +88,19 @@ enum Commands {
     },
     /// Wrap a stdio MCP server, forwarding JSON-RPC transparently while recording redacted events.
     McpWrap {
+        /// Explicit ULID session ID (otherwise reads INFRANERV_SESSION_ID or generates one).
+        #[arg(long)]
+        session_id: Option<String>,
         /// Write redacted infranerv.event/1 NDJSON events to this file.
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Canary file path substring that triggers a policy alert event.
+        /// Canary file path substring that triggers a policy alert/block event.
         #[arg(long = "canary")]
         canaries: Vec<String>,
-        /// Denied host/IP substring that triggers a policy alert event.
+        /// Denied host/IP substring that triggers a policy alert/block event.
         #[arg(long = "deny-host")]
         denied_hosts: Vec<String>,
-        /// Fail (exit 1) if any policy violation is detected during the session.
+        /// Block violating requests/responses inline and exit 2 if any policy violation occurs.
         #[arg(long)]
         strict: bool,
         /// MCP server command and arguments.
@@ -101,19 +109,49 @@ enum Commands {
     },
     /// Normalize an agent hook payload from stdin into a redacted infranerv.event/1 envelope.
     Hook {
+        /// Explicit ULID session ID (otherwise reads INFRANERV_SESSION_ID or generates one).
+        #[arg(long)]
+        session_id: Option<String>,
         /// Label identifying the hook origin (e.g. claude-code, custom-harness).
         #[arg(long, default_value = "agent-hook")]
         source: String,
         /// Write redacted infranerv.event/1 NDJSON event to this file (otherwise stdout).
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Canary file path substring that triggers a policy alert event.
+        /// Canary file path substring that triggers a policy alert/block event.
         #[arg(long = "canary")]
         canaries: Vec<String>,
-        /// Denied host/IP substring that triggers a policy alert event.
+        /// Denied host/IP substring that triggers a policy alert/block event.
         #[arg(long = "deny-host")]
         denied_hosts: Vec<String>,
-        /// Exit non-zero if a policy violation is detected.
+        /// Mark violation as blocked and exit 2 if a policy violation is detected.
+        #[arg(long)]
+        strict: bool,
+    },
+    /// Correlate kernel-verified eBPF events against declared MCP/hook event logs.
+    Correlate {
+        /// Path to kernel-verified eBPF NDJSON log.
+        #[arg(long)]
+        ebpf: PathBuf,
+        /// Path(s) to declared MCP/hook NDJSON log(s).
+        #[arg(long = "declared", required = true)]
+        declared: Vec<PathBuf>,
+        /// Canary file path substring(s) to detect in kernel file.open events.
+        #[arg(long = "canary")]
+        canaries: Vec<String>,
+        /// Denied host/IP substring(s) to detect in kernel net.connect events.
+        #[arg(long = "deny-host")]
+        denied_hosts: Vec<String>,
+        /// Additional path prefix(es) to flag if opened without being declared.
+        #[arg(long = "watch-path")]
+        watch_paths: Vec<String>,
+        /// Write finding events (infranerv.event/1 NDJSON) to this file.
+        #[arg(short, long)]
+        output: Option<PathBuf>,
+        /// Emit finding NDJSON to stdout instead of a human-readable summary.
+        #[arg(long)]
+        json: bool,
+        /// Exit 2 if any undeclared action or policy breach is detected.
         #[arg(long)]
         strict: bool,
     },
@@ -146,6 +184,17 @@ struct VersionInfo {
     event_schema: &'static str,
     license: &'static str,
     repository: &'static str,
+}
+
+struct CorrelateArgs {
+    ebpf: PathBuf,
+    declared: Vec<PathBuf>,
+    canaries: Vec<String>,
+    denied_hosts: Vec<String>,
+    watch_paths: Vec<String>,
+    output: Option<PathBuf>,
+    json: bool,
+    strict: bool,
 }
 
 fn main() -> ExitCode {
@@ -200,12 +249,14 @@ fn try_main() -> Result<ExitCode> {
         }
         Commands::Trace {
             ebpf_object,
+            session_id,
             output,
             json,
             settle_ms,
             kill_on_exit,
             command,
         } => {
+            let resolved_sid = resolve_session_id(session_id)?;
             let mut file_writer = match &output {
                 Some(path) => {
                     let file = File::create(path).with_context(|| {
@@ -222,6 +273,7 @@ fn try_main() -> Result<ExitCode> {
                 settle_ms,
                 kill_on_exit,
                 child_stdout_to_stderr: output.is_none() && json,
+                session_id: Some(resolved_sid),
             };
 
             let summary = run_trace(&cfg, |redacted| {
@@ -262,19 +314,46 @@ fn try_main() -> Result<ExitCode> {
             Ok(ExitCode::from(code))
         }
         Commands::McpWrap {
+            session_id,
             output,
             canaries,
             denied_hosts,
             strict,
             server_cmd,
-        } => run_mcp_wrap(output, canaries, denied_hosts, strict, server_cmd),
+        } => {
+            let sid = resolve_session_id(session_id)?;
+            run_mcp_wrap(sid, output, canaries, denied_hosts, strict, server_cmd)
+        }
         Commands::Hook {
+            session_id,
             source,
             output,
             canaries,
             denied_hosts,
             strict,
-        } => run_hook(source, output, canaries, denied_hosts, strict),
+        } => {
+            let sid = resolve_session_id(session_id)?;
+            run_hook(sid, source, output, canaries, denied_hosts, strict)
+        }
+        Commands::Correlate {
+            ebpf,
+            declared,
+            canaries,
+            denied_hosts,
+            watch_paths,
+            output,
+            json,
+            strict,
+        } => run_correlate(CorrelateArgs {
+            ebpf,
+            declared,
+            canaries,
+            denied_hosts,
+            watch_paths,
+            output,
+            json,
+            strict,
+        }),
         Commands::Version { json } => {
             let info = VersionInfo {
                 name: "infranerv",
@@ -312,7 +391,81 @@ fn try_main() -> Result<ExitCode> {
     }
 }
 
+fn resolve_session_id(explicit: Option<String>) -> Result<Ulid> {
+    if let Some(s) = explicit {
+        return s
+            .parse::<Ulid>()
+            .with_context(|| format!("invalid --session-id ULID '{s}'"));
+    }
+    if let Ok(env_val) = std::env::var("INFRANERV_SESSION_ID") {
+        let trimmed = env_val.trim();
+        if !trimmed.is_empty() {
+            return trimmed
+                .parse::<Ulid>()
+                .with_context(|| format!("invalid INFRANERV_SESSION_ID ULID '{trimmed}'"));
+        }
+    }
+    Ok(Ulid::generate())
+}
+
+#[cfg(target_os = "linux")]
+fn monotonic_now_ns() -> u64 {
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+    unsafe extern "C" {
+        fn clock_gettime(clk_id: i32, tp: *mut Timespec) -> i32;
+    }
+    const CLOCK_MONOTONIC: i32 = 1;
+    let mut ts = Timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: ts is a valid stack-allocated Timespec writable by clock_gettime.
+    let rc = unsafe { clock_gettime(CLOCK_MONOTONIC, &mut ts) };
+    if rc == 0 && ts.tv_sec >= 0 && ts.tv_nsec >= 0 {
+        (ts.tv_sec as u64)
+            .saturating_mul(1_000_000_000)
+            .saturating_add(ts.tv_nsec as u64)
+    } else {
+        0
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn monotonic_now_ns() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
+}
+
+fn json_rpc_error_for_line(raw: &str, findings: &[PolicyFinding]) -> Option<String> {
+    let v: Value = serde_json::from_str(raw).ok()?;
+    let id = v.get("id")?;
+    if id.is_null() {
+        return None;
+    }
+    let rules = findings
+        .iter()
+        .map(|f| format!("{}:{}", f.rule, f.target))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let resp = json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {
+            "code": -32001,
+            "message": format!("blocked by infranerv policy ({rules})")
+        }
+    });
+    serde_json::to_string(&resp).ok()
+}
+
 fn run_mcp_wrap(
+    session_id: Ulid,
     output: Option<PathBuf>,
     canaries: Vec<String>,
     denied_hosts: Vec<String>,
@@ -321,6 +474,7 @@ fn run_mcp_wrap(
 ) -> Result<ExitCode> {
     let mut child: Child = Command::new(&server_cmd[0])
         .args(&server_cmd[1..])
+        .env("INFRANERV_SESSION_ID", session_id.to_string())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit())
@@ -339,8 +493,9 @@ fn run_mcp_wrap(
         None => Arc::new(Mutex::new(Box::new(BufWriter::new(io::stderr())))),
     };
 
+    let stdout_shared = Arc::new(Mutex::new(BufWriter::new(io::stdout())));
     let emitter = Arc::new(Mutex::new(SessionEmitter::new(
-        Ulid::generate(),
+        session_id,
         PolicyRules {
             canary_paths: canaries,
             denied_hosts,
@@ -351,26 +506,45 @@ fn run_mcp_wrap(
     let sink_out = Arc::clone(&event_sink);
     let emitter_out = Arc::clone(&emitter);
     let violations_out = Arc::clone(&violations);
+    let stdout_reader = Arc::clone(&stdout_shared);
 
     let reader_thread = thread::spawn(move || -> Result<()> {
         let mut reader = BufReader::new(child_stdout);
-        let mut stdout = io::BufWriter::new(io::stdout());
         let mut line = String::new();
         while reader.read_line(&mut line)? > 0 {
             let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+            let mut blocked = false;
+            let mut synthetic_err: Option<String> = None;
+
             if !trimmed.is_empty() {
+                let mono = monotonic_now_ns();
                 let mut em = emitter_out.lock().unwrap();
-                let (ev_opt, findings) = em.record_mcp_frame("server->client", trimmed)?;
+                let (ev_opt, findings) =
+                    em.record_mcp_frame_at("server->client", trimmed, mono, strict)?;
                 if !findings.is_empty() {
                     *violations_out.lock().unwrap() += findings.len();
+                    if strict {
+                        blocked = true;
+                        synthetic_err = json_rpc_error_for_line(trimmed, &findings);
+                    }
                 }
                 if let Some(redacted) = ev_opt {
                     let mut sink = sink_out.lock().unwrap();
                     let _ = write_event_line(&mut *sink, &redacted, true);
                 }
             }
-            stdout.write_all(line.as_bytes())?;
-            stdout.flush()?;
+
+            if blocked {
+                if let Some(err_json) = synthetic_err {
+                    let mut out = stdout_reader.lock().unwrap();
+                    writeln!(out, "{err_json}")?;
+                    out.flush()?;
+                }
+            } else {
+                let mut out = stdout_reader.lock().unwrap();
+                out.write_all(line.as_bytes())?;
+                out.flush()?;
+            }
             line.clear();
         }
         Ok(())
@@ -382,16 +556,31 @@ fn run_mcp_wrap(
         if l.trim().is_empty() {
             continue;
         }
+        let mut blocked = false;
+        let mut synthetic_err: Option<String> = None;
         {
+            let mono = monotonic_now_ns();
             let mut em = emitter.lock().unwrap();
-            let (ev_opt, findings) = em.record_mcp_frame("client->server", &l)?;
+            let (ev_opt, findings) = em.record_mcp_frame_at("client->server", &l, mono, strict)?;
             if !findings.is_empty() {
                 *violations.lock().unwrap() += findings.len();
+                if strict {
+                    blocked = true;
+                    synthetic_err = json_rpc_error_for_line(&l, &findings);
+                }
             }
             if let Some(redacted) = ev_opt {
                 let mut sink = event_sink.lock().unwrap();
                 let _ = write_event_line(&mut *sink, &redacted, true);
             }
+        }
+        if blocked {
+            if let Some(err_json) = synthetic_err {
+                let mut out = stdout_shared.lock().unwrap();
+                writeln!(out, "{err_json}")?;
+                out.flush()?;
+            }
+            continue;
         }
         writeln!(child_stdin, "{l}")?;
         child_stdin.flush()?;
@@ -420,6 +609,7 @@ fn run_mcp_wrap(
 }
 
 fn run_hook(
+    session_id: Ulid,
     source: String,
     output: Option<PathBuf>,
     canaries: Vec<String>,
@@ -428,13 +618,14 @@ fn run_hook(
 ) -> Result<ExitCode> {
     let raw_input = io::read_to_string(io::stdin()).context("failed reading hook payload")?;
     let mut emitter = SessionEmitter::new(
-        Ulid::generate(),
+        session_id,
         PolicyRules {
             canary_paths: canaries,
             denied_hosts,
         },
     );
-    let (redacted, findings) = emitter.record_hook(&source, &raw_input)?;
+    let (redacted, findings) =
+        emitter.record_hook_at(&source, &raw_input, monotonic_now_ns(), strict)?;
     match output {
         Some(path) => {
             let mut f = File::create(&path)
@@ -448,6 +639,103 @@ fn run_hook(
         }
     }
     if strict && !findings.is_empty() {
+        return Ok(ExitCode::from(2));
+    }
+    Ok(ExitCode::SUCCESS)
+}
+
+fn run_correlate(args: CorrelateArgs) -> Result<ExitCode> {
+    let ebpf_raw = fs::read_to_string(&args.ebpf)
+        .with_context(|| format!("failed to read eBPF log '{}'", args.ebpf.display()))?;
+    let mut declared_raw = String::new();
+    for path in &args.declared {
+        let part = fs::read_to_string(path)
+            .with_context(|| format!("failed to read declared log '{}'", path.display()))?;
+        declared_raw.push_str(&part);
+        if !part.ends_with('\n') {
+            declared_raw.push('\n');
+        }
+    }
+
+    let report = correlate_ndjson(
+        &ebpf_raw,
+        &declared_raw,
+        &CorrelateConfig {
+            canary_paths: args.canaries,
+            denied_hosts: args.denied_hosts,
+            watch_paths: args.watch_paths,
+        },
+        monotonic_now_ns(),
+    )
+    .context("correlation failed")?;
+
+    if let Some(path) = &args.output {
+        let mut f = File::create(path)
+            .with_context(|| format!("failed to write findings '{}'", path.display()))?;
+        for finding in &report.findings {
+            write_event_line(&mut f, finding, true);
+        }
+        f.flush()?;
+    }
+
+    if args.json && args.output.is_none() {
+        let stdout = io::stdout();
+        let mut lock = stdout.lock();
+        for finding in &report.findings {
+            write_event_line(&mut lock, finding, true);
+        }
+    } else {
+        println!("InfraNerv Correlation Report");
+        println!("============================");
+        println!(
+            "Session Aligned : {} (ebpf={:?}, declared={:?})",
+            report.summary.session_aligned,
+            report.summary.session_ids_ebpf,
+            report.summary.session_ids_declared
+        );
+        println!("Clock Aligned   : {}", report.summary.clock_aligned);
+        println!(
+            "Events Scanned  : kernel_verified={}, declared={}",
+            report.summary.ebpf_events_count, report.summary.declared_events_count
+        );
+        println!("Findings        : {}", report.summary.findings_count);
+        for f in &report.findings {
+            let ev = f.as_event();
+            let rule = ev
+                .payload
+                .get("rule")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let target = ev
+                .payload
+                .get("target")
+                .and_then(Value::as_str)
+                .unwrap_or("-");
+            let tool = ev
+                .payload
+                .get("linked_tool")
+                .and_then(Value::as_str)
+                .unwrap_or("unlinked");
+            let rpc_id = ev
+                .payload
+                .get("linked_rpc_id")
+                .map(Value::to_string)
+                .unwrap_or_else(|| "null".to_string());
+            let delta = ev
+                .payload
+                .get("delta_ns")
+                .and_then(Value::as_str)
+                .and_then(|s| s.parse::<i128>().ok())
+                .map(|ns| format!("{:.3}ms", ns as f64 / 1_000_000.0))
+                .unwrap_or_else(|| "n/a".to_string());
+            println!(
+                "  - [{}] rule={} target={} tool={} rpc_id={} delta={} grade={:?}",
+                ev.kind, rule, target, tool, rpc_id, delta, ev.grade
+            );
+        }
+    }
+
+    if args.strict && !report.findings.is_empty() {
         return Ok(ExitCode::from(2));
     }
     Ok(ExitCode::SUCCESS)
