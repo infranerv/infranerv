@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use ulid::Ulid;
 
+use crate::policy::{CompiledPolicy, PolicySpec};
 use crate::redact::{BaselineRedactor, RedactedEvent};
 use crate::{
     ActorRef, EventEnvelope, EventSource, EvidenceGrade, ProcContext, ProtocolError,
@@ -22,12 +23,6 @@ pub struct JsonRpcMessage {
     pub error: Option<Value>,
 }
 
-#[derive(Debug, Clone, Default)]
-pub struct PolicyRules {
-    pub canary_paths: Vec<String>,
-    pub denied_hosts: Vec<String>,
-}
-
 #[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct PolicyFinding {
     pub rule: String,
@@ -39,12 +34,12 @@ pub struct SessionEmitter {
     pub session_id: Ulid,
     pub host_id: String,
     pub seq: u64,
-    pub policy: PolicyRules,
+    pub policy: CompiledPolicy,
 }
 
 impl SessionEmitter {
     #[must_use]
-    pub fn new(session_id: Ulid, policy: PolicyRules) -> Self {
+    pub fn new(session_id: Ulid, policy: CompiledPolicy) -> Self {
         let host_id = fs::read_to_string("/etc/hostname")
             .map(|s| s.trim().to_string())
             .ok()
@@ -56,6 +51,10 @@ impl SessionEmitter {
             seq: 0,
             policy,
         }
+    }
+
+    pub fn from_spec(session_id: Ulid, spec: &PolicySpec) -> Result<Self, ProtocolError> {
+        Ok(Self::new(session_id, spec.compile()?))
     }
 
     pub fn record_mcp_frame(
@@ -299,26 +298,20 @@ fn wall_time_ns() -> u64 {
 
 fn evaluate_value_policy(
     val: &Value,
-    policy: &PolicyRules,
+    policy: &CompiledPolicy,
     block_on_violation: bool,
 ) -> Vec<PolicyFinding> {
     let action = if block_on_violation { "block" } else { "alert" };
     let mut out = Vec::new();
     collect_strings(val, &mut |s| {
-        for canary in &policy.canary_paths {
-            if !canary.is_empty() && s.contains(canary) {
+        for (rule, target) in policy.match_declared_string(s) {
+            if !out
+                .iter()
+                .any(|f: &PolicyFinding| f.rule == rule && f.target == target)
+            {
                 out.push(PolicyFinding {
-                    rule: "canary_path_access".to_string(),
-                    target: canary.clone(),
-                    action: action.to_string(),
-                });
-            }
-        }
-        for host in &policy.denied_hosts {
-            if !host.is_empty() && s.contains(host) {
-                out.push(PolicyFinding {
-                    rule: "denied_egress_host".to_string(),
-                    target: host.clone(),
+                    rule: rule.to_string(),
+                    target,
                     action: action.to_string(),
                 });
             }
@@ -371,13 +364,15 @@ mod tests {
 
     #[test]
     fn mcp_tool_call_detects_canary_and_redacts_secrets() {
-        let mut emitter = SessionEmitter::new(
+        let mut emitter = SessionEmitter::from_spec(
             Ulid::generate(),
-            PolicyRules {
+            &PolicySpec {
                 canary_paths: vec!["/tmp/infranerv-canary.token".into()],
                 denied_hosts: vec!["127.0.0.1".into()],
+                ..PolicySpec::default()
             },
-        );
+        )
+        .unwrap();
         let frame = json!({
             "jsonrpc": "2.0",
             "id": 2,

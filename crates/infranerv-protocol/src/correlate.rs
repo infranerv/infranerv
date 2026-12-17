@@ -7,17 +7,11 @@ use serde_json::{Value, json};
 use ulid::Ulid;
 
 use crate::mcp::{collect_strings, format_rfc3339_utc};
+use crate::policy::{PolicySpec, extract_host_tokens, normalize_path, parse_ip_normalized};
 use crate::redact::{BaselineRedactor, RedactedEvent};
 use crate::{ActorRef, EventEnvelope, EventSource, EvidenceGrade, ProtocolError, SCHEMA_EVENT_V1};
 
 const MAX_ALIGNED_SKEW_NS: u128 = 3_600_000_000_000; // 1 hour
-
-#[derive(Debug, Clone, Default)]
-pub struct CorrelateConfig {
-    pub canary_paths: Vec<String>,
-    pub denied_hosts: Vec<String>,
-    pub watch_paths: Vec<String>,
-}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CorrelationSummary {
@@ -37,7 +31,8 @@ pub struct CorrelationReport {
 }
 
 struct DeclaredCall {
-    mono_ns: u128,
+    start_ns: u128,
+    end_ns: Option<u128>,
     event_id: String,
     tool: String,
     rpc_id: Value,
@@ -62,20 +57,34 @@ fn parse_mono(ev: &EventEnvelope) -> Option<u128> {
     ev.t_mono_ns.parse::<u128>().ok()
 }
 
-fn is_declared_match(declared: &[String], candidate: &str) -> bool {
-    let base = candidate.rsplit('/').next().unwrap_or(candidate);
-    declared.iter().any(|d| {
-        !d.is_empty()
-            && (d == candidate || d.contains(candidate) || (!base.is_empty() && d == base))
+fn is_path_declared(declared_paths: &BTreeSet<String>, candidate_norm: &str) -> bool {
+    declared_paths.contains(candidate_norm)
+}
+
+fn is_exec_declared(declared_strings: &[String], candidate_norm: &str) -> bool {
+    let base = candidate_norm.rsplit('/').next().unwrap_or(candidate_norm);
+    declared_strings.iter().any(|s| {
+        if s.contains('/') && normalize_path(s) == candidate_norm {
+            return true;
+        }
+        !base.is_empty() && s.trim() == base
     })
+}
+
+fn is_ip_declared(declared_ips: &BTreeSet<String>, raw_ip: &str) -> bool {
+    match parse_ip_normalized(raw_ip) {
+        Some(ip) => declared_ips.contains(&ip.to_string()),
+        None => false,
+    }
 }
 
 pub fn correlate_ndjson(
     ebpf_raw: &str,
     declared_raw: &str,
-    cfg: &CorrelateConfig,
+    spec: &PolicySpec,
     now_mono_ns: u64,
 ) -> Result<CorrelationReport, ProtocolError> {
+    let policy = spec.compile()?;
     let ebpf_all = parse_ndjson(ebpf_raw, "ebpf")?;
     let declared_all = parse_ndjson(declared_raw, "declared")?;
 
@@ -110,22 +119,35 @@ pub fn correlate_ndjson(
     };
 
     let mut declared_strings = Vec::new();
-    let mut calls = Vec::new();
+    let mut declared_paths = BTreeSet::new();
+    let mut declared_ips = BTreeSet::new();
+    let mut calls: Vec<DeclaredCall> = Vec::new();
+    let mut response_ends: BTreeMap<String, u128> = BTreeMap::new();
 
     for ev in &declared_events {
-        let is_call_claim = matches!(
-            ev.kind.as_str(),
-            "mcp.tool_call" | "mcp.policy_violation" | "hook.tool_event" | "hook.policy_violation"
-        );
-        if !is_call_claim {
-            continue;
-        }
         let dir_is_response = ev
             .payload
             .get("direction")
             .and_then(Value::as_str)
             .is_some_and(|d| d == "server->client");
         if dir_is_response {
+            if let (Some(mono_ns), Some(rpc_id)) = (parse_mono(ev), ev.payload.get("rpc_id"))
+                && !rpc_id.is_null()
+            {
+                let key = rpc_id.to_string();
+                response_ends
+                    .entry(key)
+                    .and_modify(|cur| *cur = (*cur).max(mono_ns))
+                    .or_insert(mono_ns);
+            }
+            continue;
+        }
+
+        let is_call_claim = matches!(
+            ev.kind.as_str(),
+            "mcp.tool_call" | "mcp.policy_violation" | "hook.tool_event" | "hook.policy_violation"
+        );
+        if !is_call_claim {
             continue;
         }
 
@@ -135,12 +157,23 @@ pub fn correlate_ndjson(
             .or_else(|| ev.payload.pointer("/input/tool_input"))
             .or_else(|| ev.payload.get("input"))
         {
-            collect_strings(args, &mut |s| declared_strings.push(s.to_string()));
+            collect_strings(args, &mut |s| {
+                declared_strings.push(s.to_string());
+                if s.contains('/') && !s.contains("://") {
+                    declared_paths.insert(normalize_path(s));
+                }
+                for tok in extract_host_tokens(s) {
+                    if let Some(ip) = parse_ip_normalized(&tok) {
+                        declared_ips.insert(ip.to_string());
+                    }
+                }
+            });
         }
 
         if let Some(mono_ns) = parse_mono(ev) {
             calls.push(DeclaredCall {
-                mono_ns,
+                start_ns: mono_ns,
+                end_ns: None,
                 event_id: ev.event_id.to_string(),
                 tool: ev
                     .payload
@@ -152,8 +185,17 @@ pub fn correlate_ndjson(
             });
         }
     }
-    calls.sort_by_key(|c| c.mono_ns);
-    let first_call_mono = calls.first().map(|c| c.mono_ns);
+
+    for c in &mut calls {
+        if !c.rpc_id.is_null()
+            && let Some(end_ns) = response_ends.get(&c.rpc_id.to_string())
+            && *end_ns >= c.start_ns
+        {
+            c.end_ns = Some(*end_ns);
+        }
+    }
+    calls.sort_by_key(|c| c.start_ns);
+    let first_call_mono = calls.first().map(|c| c.start_ns);
 
     let host_id = fs::read_to_string("/etc/hostname")
         .map(|s| s.trim().to_string())
@@ -183,13 +225,25 @@ pub fn correlate_ndjson(
                     declared_present: bool|
      -> Result<(), ProtocolError> {
         let k_mono = parse_mono(k_ev);
+        let active_count = if clock_aligned {
+            k_mono
+                .map(|km| {
+                    calls
+                        .iter()
+                        .filter(|c| c.start_ns <= km && c.end_ns.is_none_or(|end| km <= end))
+                        .count()
+                })
+                .unwrap_or(0)
+        } else {
+            0
+        };
         let linked = if clock_aligned {
-            k_mono.and_then(|km| calls.iter().rfind(|c| c.mono_ns <= km))
+            k_mono.and_then(|km| calls.iter().rfind(|c| c.start_ns <= km))
         } else {
             None
         };
         let delta_ns = match (k_mono, linked) {
-            (Some(km), Some(c)) => Some((km as i128 - c.mono_ns as i128).to_string()),
+            (Some(km), Some(c)) => Some((km as i128 - c.start_ns as i128).to_string()),
             _ => None,
         };
         let kind = if declared_present {
@@ -227,6 +281,7 @@ pub fn correlate_ndjson(
                 "linked_declared_event_id": linked.map(|c| c.event_id.as_str()),
                 "linked_tool": linked.map(|c| c.tool.as_str()),
                 "linked_rpc_id": linked.map(|c| c.rpc_id.clone()).unwrap_or(Value::Null),
+                "attribution_ambiguous": active_count > 1,
                 "delta_ns": delta_ns,
                 "clock_aligned": clock_aligned,
                 "session_aligned": session_aligned,
@@ -241,37 +296,34 @@ pub fn correlate_ndjson(
     for k_ev in &kernel_events {
         match k_ev.kind.as_str() {
             "file.open" => {
-                if let Some(path) = k_ev.payload.get("path").and_then(Value::as_str) {
-                    let is_canary = cfg
-                        .canary_paths
-                        .iter()
-                        .any(|c| !c.is_empty() && path.contains(c));
-                    let declared = is_declared_match(&declared_strings, path);
+                if let Some(raw_path) = k_ev.payload.get("path").and_then(Value::as_str) {
+                    let norm_path = normalize_path(raw_path);
+                    let is_canary = policy.match_canary_path(&norm_path).is_some();
+                    let declared = is_path_declared(&declared_paths, &norm_path);
                     if is_canary {
                         let rule = if declared {
                             "declared_canary_access"
                         } else {
                             "undeclared_canary_access"
                         };
-                        emit(k_ev, rule, path, declared)?;
-                    } else if cfg
-                        .watch_paths
-                        .iter()
-                        .any(|w| !w.is_empty() && path.starts_with(w))
-                        && !declared
-                    {
-                        emit(k_ev, "undeclared_file_open", path, false)?;
+                        emit(k_ev, rule, raw_path, declared)?;
+                    } else if policy.is_watched_path(&norm_path) && !declared {
+                        emit(k_ev, "undeclared_file_open", raw_path, false)?;
                     }
                 }
             }
             "proc.exec" => {
                 if let Some(filename) = k_ev.payload.get("filename").and_then(Value::as_str) {
+                    let norm_exec = normalize_path(filename);
                     let after_first_call = match (clock_aligned, first_call_mono, parse_mono(k_ev))
                     {
                         (true, Some(fc), Some(km)) => km >= fc,
                         _ => false,
                     };
-                    if after_first_call && !is_declared_match(&declared_strings, filename) {
+                    if after_first_call
+                        && !policy.is_allowed_exec(&norm_exec)
+                        && !is_exec_declared(&declared_strings, &norm_exec)
+                    {
                         emit(k_ev, "undeclared_proc_exec", filename, false)?;
                     }
                 }
@@ -283,11 +335,8 @@ pub fn correlate_ndjson(
                         Some(p) => format!("{dst_addr}:{p}"),
                         None => dst_addr.to_string(),
                     };
-                    let denied = cfg
-                        .denied_hosts
-                        .iter()
-                        .any(|h| !h.is_empty() && dst_addr.contains(h));
-                    let declared = is_declared_match(&declared_strings, dst_addr);
+                    let denied = policy.match_denied_ip(dst_addr).is_some();
+                    let declared = is_ip_declared(&declared_ips, dst_addr);
                     if denied {
                         let rule = if declared {
                             "denied_egress_attempt"
@@ -420,10 +469,10 @@ mod tests {
         let report = correlate_ndjson(
             &ebpf_lines,
             &decl,
-            &CorrelateConfig {
+            &PolicySpec {
                 canary_paths: vec!["/tmp/canary.txt".into()],
                 denied_hosts: vec!["127.0.0.1".into()],
-                watch_paths: Vec::new(),
+                ..PolicySpec::default()
             },
             2_000_000,
         )
@@ -439,6 +488,7 @@ mod tests {
             assert_eq!(f.as_event().grade, EvidenceGrade::Inferred);
             assert_eq!(f.as_event().payload["linked_tool"], "read_doc");
             assert_eq!(f.as_event().payload["linked_rpc_id"], 7);
+            assert_eq!(f.as_event().payload["attribution_ambiguous"], false);
         }
     }
 
@@ -466,15 +516,78 @@ mod tests {
         let report = correlate_ndjson(
             &ebpf,
             &decl,
-            &CorrelateConfig {
+            &PolicySpec {
                 canary_paths: vec!["/tmp/canary.txt".into()],
-                denied_hosts: Vec::new(),
-                watch_paths: Vec::new(),
+                ..PolicySpec::default()
             },
             188_511_000_000_000,
         )
         .unwrap();
         assert!(!report.summary.clock_aligned);
         assert_eq!(report.summary.findings_count, 1);
+    }
+
+    #[test]
+    fn handles_cidr_v4_mapped_v6_allow_exec_and_overlapping_calls() {
+        let sid = Ulid::generate();
+        let decl = [
+            make_ev(
+                sid,
+                1,
+                1_000_000,
+                EventSource::McpWrap,
+                EvidenceGrade::Declared,
+                "mcp.tool_call",
+                json!({"direction":"client->server","rpc_id":1,"tool":"t1","arguments":{"url":"http://127.0.0.10:8080/ok"}}),
+            ),
+            make_ev(
+                sid,
+                2,
+                1_100_000,
+                EventSource::McpWrap,
+                EvidenceGrade::Declared,
+                "mcp.tool_call",
+                json!({"direction":"client->server","rpc_id":2,"tool":"t2","arguments":{}}),
+            ),
+        ]
+        .join("\n");
+        let ebpf = [
+            make_ev(
+                sid,
+                1,
+                1_200_000,
+                EventSource::Ebpf,
+                EvidenceGrade::KernelVerified,
+                "proc.exec",
+                json!({"filename":"/usr/bin/true"}),
+            ),
+            make_ev(
+                sid,
+                2,
+                1_250_000,
+                EventSource::Ebpf,
+                EvidenceGrade::KernelVerified,
+                "net.connect",
+                json!({"dst_addr":"::ffff:127.0.0.1","dst_port":9}),
+            ),
+        ]
+        .join("\n");
+
+        let report = correlate_ndjson(
+            &ebpf,
+            &decl,
+            &PolicySpec {
+                denied_cidrs: vec!["127.0.0.0/8".into()],
+                allowed_execs: vec!["/usr/bin/true".into()],
+                ..PolicySpec::default()
+            },
+            2_000_000,
+        )
+        .unwrap();
+
+        assert_eq!(report.summary.findings_count, 1);
+        let ev = report.findings[0].as_event();
+        assert_eq!(ev.payload["rule"], "undeclared_denied_egress");
+        assert_eq!(ev.payload["attribution_ambiguous"], true);
     }
 }

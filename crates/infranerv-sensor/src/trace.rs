@@ -45,6 +45,7 @@ pub struct TraceConfig {
     pub kill_on_exit: bool,
     pub child_stdout_to_stderr: bool,
     pub session_id: Option<Ulid>,
+    pub keep_root: bool,
 }
 
 #[derive(Debug)]
@@ -166,12 +167,13 @@ where
 
     let command = &cfg.command;
     let stdout_to_stderr = cfg.child_stdout_to_stderr;
+    let drop_ids = resolve_sudo_ids(cfg.keep_root);
 
     let events_captured = run_probe_session(
         &probe_cfg,
         || {
             let (child_pid, go_wr, err_rd) =
-                spawn_gated_child(command, session_id, stdout_to_stderr)?;
+                spawn_gated_child(command, session_id, drop_ids, stdout_to_stderr)?;
             root_pid = u32::try_from(child_pid).unwrap_or(0);
 
             let procs_path = cg_path.join("cgroup.procs");
@@ -283,9 +285,32 @@ where
     })
 }
 
+#[derive(Clone, Copy)]
+struct DropIds {
+    uid: libc::uid_t,
+    gid: libc::gid_t,
+}
+
+fn resolve_sudo_ids(keep_root: bool) -> Option<DropIds> {
+    if keep_root {
+        return None;
+    }
+    // SAFETY: geteuid has no preconditions and cannot fail.
+    if unsafe { libc::geteuid() } != 0 {
+        return None;
+    }
+    let uid: libc::uid_t = std::env::var("SUDO_UID").ok()?.trim().parse().ok()?;
+    let gid: libc::gid_t = std::env::var("SUDO_GID").ok()?.trim().parse().ok()?;
+    if uid == 0 {
+        return None;
+    }
+    Some(DropIds { uid, gid })
+}
+
 fn spawn_gated_child(
     command: &[String],
     session_id: Ulid,
+    drop_ids: Option<DropIds>,
     stdout_to_stderr: bool,
 ) -> Result<(libc::pid_t, OwnedFd, OwnedFd), SensorError> {
     let exe_path = resolve_executable(&command[0])
@@ -356,6 +381,7 @@ fn spawn_gated_child(
                 arg_ptrs.as_ptr(),
                 env_ptrs.as_ptr(),
                 pipes,
+                drop_ids,
                 stdout_to_stderr,
             )
         };
@@ -371,6 +397,7 @@ unsafe fn child_entry(
     argv: *const *const libc::c_char,
     envp: *const *const libc::c_char,
     pipes: ChildPipes,
+    drop_ids: Option<DropIds>,
     stdout_to_stderr: bool,
 ) -> ! {
     unsafe {
@@ -398,6 +425,20 @@ unsafe fn child_entry(
             break;
         }
         libc::close(pipes.go_rd);
+
+        if let Some(ids) = drop_ids {
+            let gid = ids.gid;
+            if libc::setgroups(1, &gid) != 0
+                || libc::setresgid(gid, gid, gid) != 0
+                || libc::setresuid(ids.uid, ids.uid, ids.uid) != 0
+            {
+                let errno = *libc::__errno_location();
+                let buf = errno.to_ne_bytes();
+                let _ = libc::write(pipes.err_wr, buf.as_ptr().cast::<libc::c_void>(), buf.len());
+                let _ = libc::close(pipes.err_wr);
+                libc::_exit(126);
+            }
+        }
 
         libc::execve(exe, argv, envp);
 

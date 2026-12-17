@@ -1,23 +1,67 @@
 use std::fs::{self, File};
 use std::io::{self, BufRead, BufReader, BufWriter, Write};
+use std::os::fd::AsRawFd;
 use std::path::PathBuf;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
 use anyhow::{Context, Result, bail};
-use clap::{Parser, Subcommand};
+use clap::{Args, Parser, Subcommand};
 use infranerv_doctor::{CoverageTier, run_diagnostics};
 use infranerv_protocol::canonical::admit_and_canonicalize_raw;
-use infranerv_protocol::correlate::{CorrelateConfig, correlate_ndjson};
-use infranerv_protocol::mcp::{PolicyFinding, PolicyRules, SessionEmitter};
-use infranerv_protocol::redact::RedactedEvent;
+use infranerv_protocol::chain::{SessionChainer, verify_session_ndjson};
+use infranerv_protocol::correlate::correlate_ndjson;
+use infranerv_protocol::mcp::{PolicyFinding, SessionEmitter};
+use infranerv_protocol::policy::PolicySpec;
 use infranerv_protocol::{EventEnvelope, SCHEMA_EVENT_V1};
 use infranerv_sensor::trace::{TraceConfig, run_trace};
 use infranerv_sensor::{ProbeConfig, run_probe};
 use serde::Serialize;
 use serde_json::{Value, json};
 use ulid::Ulid;
+
+#[derive(Args, Debug, Clone, Default)]
+struct PolicyArgs {
+    /// Optional JSON policy file (supports canary_paths, denied_hosts, denied_cidrs, watch_paths, allowed_execs, allow_read, allow_write).
+    #[arg(long)]
+    policy: Option<PathBuf>,
+    /// Canary file path(s) that trigger policy alerts/blocks.
+    #[arg(long = "canary")]
+    canaries: Vec<String>,
+    /// Denied hostname or IP/CIDR entry/entries.
+    #[arg(long = "deny-host")]
+    denied_hosts: Vec<String>,
+    /// Denied IP/CIDR block(s) (e.g. 127.0.0.0/8, 169.254.169.254/32, ::1/128).
+    #[arg(long = "deny-cidr")]
+    denied_cidrs: Vec<String>,
+    /// Additional path prefix(es) to flag when opened without being declared.
+    #[arg(long = "watch-path")]
+    watch_paths: Vec<String>,
+    /// Binary path(s) allowed to exec after a tool call without flagging undeclared_proc_exec.
+    #[arg(long = "allow-exec")]
+    allowed_execs: Vec<String>,
+}
+
+impl PolicyArgs {
+    fn load_spec(&self) -> Result<PolicySpec> {
+        let mut spec = match &self.policy {
+            Some(path) => PolicySpec::from_json_file(path)
+                .with_context(|| format!("failed to load policy '{}'", path.display()))?,
+            None => PolicySpec::default(),
+        };
+        spec.merge_from(PolicySpec {
+            canary_paths: self.canaries.clone(),
+            denied_hosts: self.denied_hosts.clone(),
+            denied_cidrs: self.denied_cidrs.clone(),
+            watch_paths: self.watch_paths.clone(),
+            allowed_execs: self.allowed_execs.clone(),
+            allow_read: Vec::new(),
+            allow_write: Vec::new(),
+        });
+        Ok(spec)
+    }
+}
 
 #[derive(Parser)]
 #[command(
@@ -70,7 +114,7 @@ enum Commands {
         /// Explicit ULID session ID (otherwise reads INFRANERV_SESSION_ID or generates one).
         #[arg(long)]
         session_id: Option<String>,
-        /// Write redacted infranerv.event/1 NDJSON events to this file.
+        /// Write redacted, hash-chained infranerv.event/1 NDJSON events to this file.
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// Emit NDJSON to stdout when --output is not specified (child stdout routes to stderr).
@@ -82,24 +126,23 @@ enum Commands {
         /// Kill lingering processes in the session cgroup via cgroup.kill after root exits.
         #[arg(long)]
         kill_on_exit: bool,
+        /// Keep root UID/GID for the traced child instead of dropping to SUDO_UID:SUDO_GID.
+        #[arg(long)]
+        keep_root: bool,
         /// Command and arguments to trace.
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
     },
-    /// Wrap a stdio MCP server, forwarding JSON-RPC transparently while recording redacted events.
+    /// Wrap a stdio MCP server, forwarding JSON-RPC transparently while recording hash-chained events.
     McpWrap {
         /// Explicit ULID session ID (otherwise reads INFRANERV_SESSION_ID or generates one).
         #[arg(long)]
         session_id: Option<String>,
-        /// Write redacted infranerv.event/1 NDJSON events to this file.
+        /// Write redacted, hash-chained infranerv.event/1 NDJSON events to this file.
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Canary file path substring that triggers a policy alert/block event.
-        #[arg(long = "canary")]
-        canaries: Vec<String>,
-        /// Denied host/IP substring that triggers a policy alert/block event.
-        #[arg(long = "deny-host")]
-        denied_hosts: Vec<String>,
+        #[command(flatten)]
+        policy: PolicyArgs,
         /// Block violating requests/responses inline and exit 2 if any policy violation occurs.
         #[arg(long)]
         strict: bool,
@@ -107,7 +150,7 @@ enum Commands {
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         server_cmd: Vec<String>,
     },
-    /// Normalize an agent hook payload from stdin into a redacted infranerv.event/1 envelope.
+    /// Normalize an agent hook payload from stdin into a redacted, hash-chained infranerv.event/1 envelope.
     Hook {
         /// Explicit ULID session ID (otherwise reads INFRANERV_SESSION_ID or generates one).
         #[arg(long)]
@@ -115,15 +158,11 @@ enum Commands {
         /// Label identifying the hook origin (e.g. claude-code, custom-harness).
         #[arg(long, default_value = "agent-hook")]
         source: String,
-        /// Write redacted infranerv.event/1 NDJSON event to this file (otherwise stdout).
+        /// Write redacted, hash-chained infranerv.event/1 NDJSON event to this file (otherwise stdout).
         #[arg(short, long)]
         output: Option<PathBuf>,
-        /// Canary file path substring that triggers a policy alert/block event.
-        #[arg(long = "canary")]
-        canaries: Vec<String>,
-        /// Denied host/IP substring that triggers a policy alert/block event.
-        #[arg(long = "deny-host")]
-        denied_hosts: Vec<String>,
+        #[command(flatten)]
+        policy: PolicyArgs,
         /// Mark violation as blocked and exit 2 if a policy violation is detected.
         #[arg(long)]
         strict: bool,
@@ -136,16 +175,9 @@ enum Commands {
         /// Path(s) to declared MCP/hook NDJSON log(s).
         #[arg(long = "declared", required = true)]
         declared: Vec<PathBuf>,
-        /// Canary file path substring(s) to detect in kernel file.open events.
-        #[arg(long = "canary")]
-        canaries: Vec<String>,
-        /// Denied host/IP substring(s) to detect in kernel net.connect events.
-        #[arg(long = "deny-host")]
-        denied_hosts: Vec<String>,
-        /// Additional path prefix(es) to flag if opened without being declared.
-        #[arg(long = "watch-path")]
-        watch_paths: Vec<String>,
-        /// Write finding events (infranerv.event/1 NDJSON) to this file.
+        #[command(flatten)]
+        policy: PolicyArgs,
+        /// Write hash-chained finding events (infranerv.event/1 NDJSON) to this file.
         #[arg(short, long)]
         output: Option<PathBuf>,
         /// Emit finding NDJSON to stdout instead of a human-readable summary.
@@ -166,6 +198,11 @@ enum Commands {
         #[command(subcommand)]
         action: EventAction,
     },
+    /// Verify tamper-evident NDJSON session logs.
+    Session {
+        #[command(subcommand)]
+        action: SessionAction,
+    },
 }
 
 #[derive(Subcommand)]
@@ -173,6 +210,15 @@ enum EventAction {
     /// Verify RFC 8785 admission rules and compute the canonical SHA-256 digest of an event file.
     Verify {
         /// Path to a JSON file containing an `infranerv.event/1` envelope.
+        file: PathBuf,
+    },
+}
+
+#[derive(Subcommand)]
+enum SessionAction {
+    /// Verify RFC 8785 admission, single session_id, monotonic seq, and SHA-256 hash chain across an NDJSON log.
+    Verify {
+        /// Path to an NDJSON session log file.
         file: PathBuf,
     },
 }
@@ -186,15 +232,9 @@ struct VersionInfo {
     repository: &'static str,
 }
 
-struct CorrelateArgs {
-    ebpf: PathBuf,
-    declared: Vec<PathBuf>,
-    canaries: Vec<String>,
-    denied_hosts: Vec<String>,
-    watch_paths: Vec<String>,
-    output: Option<PathBuf>,
-    json: bool,
-    strict: bool,
+struct ChainedSink {
+    writer: Box<dyn Write + Send>,
+    chainer: SessionChainer,
 }
 
 fn main() -> ExitCode {
@@ -240,8 +280,9 @@ fn try_main() -> Result<ExitCode> {
                 session_id: None,
             };
             let stdout = io::stdout();
+            let mut chainer = SessionChainer::new();
             let count = run_probe(&cfg, |redacted| {
-                write_event_line(&mut stdout.lock(), redacted, json)
+                write_chained_line(&mut stdout.lock(), &mut chainer, redacted.as_event(), json)
             })
             .context("eBPF probe failed")?;
             eprintln!("captured {count} kernel-verified events");
@@ -254,18 +295,15 @@ fn try_main() -> Result<ExitCode> {
             json,
             settle_ms,
             kill_on_exit,
+            keep_root,
             command,
         } => {
             let resolved_sid = resolve_session_id(session_id)?;
             let mut file_writer = match &output {
-                Some(path) => {
-                    let file = File::create(path).with_context(|| {
-                        format!("failed to create event output '{}'", path.display())
-                    })?;
-                    Some(BufWriter::new(file))
-                }
+                Some(path) => Some(BufWriter::new(create_user_owned_file(path)?)),
                 None => None,
             };
+            let mut chainer = SessionChainer::new();
             let stdout = io::stdout();
             let cfg = TraceConfig {
                 ebpf_object,
@@ -274,13 +312,14 @@ fn try_main() -> Result<ExitCode> {
                 kill_on_exit,
                 child_stdout_to_stderr: output.is_none() && json,
                 session_id: Some(resolved_sid),
+                keep_root,
             };
 
             let summary = run_trace(&cfg, |redacted| {
                 if let Some(writer) = file_writer.as_mut() {
-                    write_event_line(writer, redacted, true)
+                    write_chained_line(writer, &mut chainer, redacted.as_event(), true)
                 } else {
-                    write_event_line(&mut stdout.lock(), redacted, json)
+                    write_chained_line(&mut stdout.lock(), &mut chainer, redacted.as_event(), json)
                 }
             })
             .context("trace session failed")?;
@@ -316,44 +355,36 @@ fn try_main() -> Result<ExitCode> {
         Commands::McpWrap {
             session_id,
             output,
-            canaries,
-            denied_hosts,
+            policy,
             strict,
             server_cmd,
         } => {
             let sid = resolve_session_id(session_id)?;
-            run_mcp_wrap(sid, output, canaries, denied_hosts, strict, server_cmd)
+            let spec = policy.load_spec()?;
+            run_mcp_wrap(sid, output, spec, strict, server_cmd)
         }
         Commands::Hook {
             session_id,
             source,
             output,
-            canaries,
-            denied_hosts,
+            policy,
             strict,
         } => {
             let sid = resolve_session_id(session_id)?;
-            run_hook(sid, source, output, canaries, denied_hosts, strict)
+            let spec = policy.load_spec()?;
+            run_hook(sid, source, output, spec, strict)
         }
         Commands::Correlate {
             ebpf,
             declared,
-            canaries,
-            denied_hosts,
-            watch_paths,
+            policy,
             output,
             json,
             strict,
-        } => run_correlate(CorrelateArgs {
-            ebpf,
-            declared,
-            canaries,
-            denied_hosts,
-            watch_paths,
-            output,
-            json,
-            strict,
-        }),
+        } => {
+            let spec = policy.load_spec()?;
+            run_correlate(ebpf, declared, spec, output, json, strict)
+        }
         Commands::Version { json } => {
             let info = VersionInfo {
                 name: "infranerv",
@@ -388,7 +419,61 @@ fn try_main() -> Result<ExitCode> {
                 Ok(ExitCode::SUCCESS)
             }
         },
+        Commands::Session { action } => match action {
+            SessionAction::Verify { file } => {
+                let raw = fs::read_to_string(&file)
+                    .with_context(|| format!("failed to read session log '{}'", file.display()))?;
+                match verify_session_ndjson(&raw) {
+                    Ok(summary) => {
+                        println!(
+                            "VALID  events={}  session_id={}  head_sha256={}",
+                            summary.events_verified, summary.session_id, summary.head_sha256
+                        );
+                        Ok(ExitCode::SUCCESS)
+                    }
+                    Err(err) => {
+                        eprintln!("INVALID  {err}");
+                        Ok(ExitCode::from(2))
+                    }
+                }
+            }
+        },
     }
+}
+
+fn create_user_owned_file(path: &PathBuf) -> Result<File> {
+    let file = File::create(path)
+        .with_context(|| format!("failed to create output file '{}'", path.display()))?;
+    #[cfg(target_os = "linux")]
+    fchown_to_sudo_owner(&file);
+    Ok(file)
+}
+
+#[cfg(target_os = "linux")]
+fn fchown_to_sudo_owner(file: &File) {
+    unsafe extern "C" {
+        fn geteuid() -> u32;
+        fn fchown(fd: i32, owner: u32, group: u32) -> i32;
+    }
+    // SAFETY: geteuid has no preconditions.
+    if unsafe { geteuid() } != 0 {
+        return;
+    }
+    let (Some(uid), Some(gid)) = (
+        std::env::var("SUDO_UID")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok()),
+        std::env::var("SUDO_GID")
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok()),
+    ) else {
+        return;
+    };
+    if uid == 0 {
+        return;
+    }
+    // SAFETY: file.as_raw_fd() is a valid open descriptor owned by `file`.
+    let _ = unsafe { fchown(file.as_raw_fd(), uid, gid) };
 }
 
 fn resolve_session_id(explicit: Option<String>) -> Result<Ulid> {
@@ -467,11 +552,13 @@ fn json_rpc_error_for_line(raw: &str, findings: &[PolicyFinding]) -> Option<Stri
 fn run_mcp_wrap(
     session_id: Ulid,
     output: Option<PathBuf>,
-    canaries: Vec<String>,
-    denied_hosts: Vec<String>,
+    policy_spec: PolicySpec,
     strict: bool,
     server_cmd: Vec<String>,
 ) -> Result<ExitCode> {
+    let compiled_emitter = SessionEmitter::from_spec(session_id, &policy_spec)
+        .context("invalid policy configuration")?;
+
     let mut child: Child = Command::new(&server_cmd[0])
         .args(&server_cmd[1..])
         .env("INFRANERV_SESSION_ID", session_id.to_string())
@@ -484,23 +571,17 @@ fn run_mcp_wrap(
     let mut child_stdin = child.stdin.take().context("child stdin unavailable")?;
     let child_stdout = child.stdout.take().context("child stdout unavailable")?;
 
-    let event_sink: Arc<Mutex<Box<dyn Write + Send>>> = match output {
-        Some(path) => {
-            let f = File::create(&path)
-                .with_context(|| format!("failed to create event log '{}'", path.display()))?;
-            Arc::new(Mutex::new(Box::new(BufWriter::new(f))))
-        }
-        None => Arc::new(Mutex::new(Box::new(BufWriter::new(io::stderr())))),
+    let writer: Box<dyn Write + Send> = match output {
+        Some(path) => Box::new(BufWriter::new(create_user_owned_file(&path)?)),
+        None => Box::new(BufWriter::new(io::stderr())),
     };
+    let event_sink = Arc::new(Mutex::new(ChainedSink {
+        writer,
+        chainer: SessionChainer::new(),
+    }));
 
     let stdout_shared = Arc::new(Mutex::new(BufWriter::new(io::stdout())));
-    let emitter = Arc::new(Mutex::new(SessionEmitter::new(
-        session_id,
-        PolicyRules {
-            canary_paths: canaries,
-            denied_hosts,
-        },
-    )));
+    let emitter = Arc::new(Mutex::new(compiled_emitter));
     let violations = Arc::new(Mutex::new(0usize));
 
     let sink_out = Arc::clone(&event_sink);
@@ -517,8 +598,9 @@ fn run_mcp_wrap(
             let mut synthetic_err: Option<String> = None;
 
             if !trimmed.is_empty() {
-                let mono = monotonic_now_ns();
+                // Consistent lock order: emitter -> event_sink guarantees seq & hash-chain order match disk.
                 let mut em = emitter_out.lock().unwrap();
+                let mono = monotonic_now_ns();
                 let (ev_opt, findings) =
                     em.record_mcp_frame_at("server->client", trimmed, mono, strict)?;
                 if !findings.is_empty() {
@@ -530,7 +612,8 @@ fn run_mcp_wrap(
                 }
                 if let Some(redacted) = ev_opt {
                     let mut sink = sink_out.lock().unwrap();
-                    let _ = write_event_line(&mut *sink, &redacted, true);
+                    let ChainedSink { writer, chainer } = &mut *sink;
+                    let _ = write_chained_line(writer.as_mut(), chainer, redacted.as_event(), true);
                 }
             }
 
@@ -559,8 +642,9 @@ fn run_mcp_wrap(
         let mut blocked = false;
         let mut synthetic_err: Option<String> = None;
         {
-            let mono = monotonic_now_ns();
+            // Consistent lock order: emitter -> event_sink.
             let mut em = emitter.lock().unwrap();
+            let mono = monotonic_now_ns();
             let (ev_opt, findings) = em.record_mcp_frame_at("client->server", &l, mono, strict)?;
             if !findings.is_empty() {
                 *violations.lock().unwrap() += findings.len();
@@ -571,7 +655,8 @@ fn run_mcp_wrap(
             }
             if let Some(redacted) = ev_opt {
                 let mut sink = event_sink.lock().unwrap();
-                let _ = write_event_line(&mut *sink, &redacted, true);
+                let ChainedSink { writer, chainer } = &mut *sink;
+                let _ = write_chained_line(writer.as_mut(), chainer, redacted.as_event(), true);
             }
         }
         if blocked {
@@ -593,7 +678,7 @@ fn run_mcp_wrap(
         .unwrap_or_else(|_| Err(anyhow::anyhow!("MCP stdout reader thread panicked")))?;
 
     if let Ok(mut sink) = event_sink.lock() {
-        let _ = sink.flush();
+        let _ = sink.writer.flush();
     }
 
     let v_count = *violations.lock().unwrap();
@@ -612,30 +697,24 @@ fn run_hook(
     session_id: Ulid,
     source: String,
     output: Option<PathBuf>,
-    canaries: Vec<String>,
-    denied_hosts: Vec<String>,
+    policy_spec: PolicySpec,
     strict: bool,
 ) -> Result<ExitCode> {
     let raw_input = io::read_to_string(io::stdin()).context("failed reading hook payload")?;
-    let mut emitter = SessionEmitter::new(
-        session_id,
-        PolicyRules {
-            canary_paths: canaries,
-            denied_hosts,
-        },
-    );
+    let mut emitter =
+        SessionEmitter::from_spec(session_id, &policy_spec).context("invalid policy")?;
     let (redacted, findings) =
         emitter.record_hook_at(&source, &raw_input, monotonic_now_ns(), strict)?;
+    let mut chainer = SessionChainer::new();
     match output {
         Some(path) => {
-            let mut f = File::create(&path)
-                .with_context(|| format!("failed to write hook event '{}'", path.display()))?;
-            write_event_line(&mut f, &redacted, true);
+            let mut f = create_user_owned_file(&path)?;
+            write_chained_line(&mut f, &mut chainer, redacted.as_event(), true);
             f.flush()?;
         }
         None => {
             let stdout = io::stdout();
-            write_event_line(&mut stdout.lock(), &redacted, true);
+            write_chained_line(&mut stdout.lock(), &mut chainer, redacted.as_event(), true);
         }
     }
     if strict && !findings.is_empty() {
@@ -644,11 +723,18 @@ fn run_hook(
     Ok(ExitCode::SUCCESS)
 }
 
-fn run_correlate(args: CorrelateArgs) -> Result<ExitCode> {
-    let ebpf_raw = fs::read_to_string(&args.ebpf)
-        .with_context(|| format!("failed to read eBPF log '{}'", args.ebpf.display()))?;
+fn run_correlate(
+    ebpf: PathBuf,
+    declared: Vec<PathBuf>,
+    policy_spec: PolicySpec,
+    output: Option<PathBuf>,
+    json: bool,
+    strict: bool,
+) -> Result<ExitCode> {
+    let ebpf_raw = fs::read_to_string(&ebpf)
+        .with_context(|| format!("failed to read eBPF log '{}'", ebpf.display()))?;
     let mut declared_raw = String::new();
-    for path in &args.declared {
+    for path in &declared {
         let part = fs::read_to_string(path)
             .with_context(|| format!("failed to read declared log '{}'", path.display()))?;
         declared_raw.push_str(&part);
@@ -657,32 +743,23 @@ fn run_correlate(args: CorrelateArgs) -> Result<ExitCode> {
         }
     }
 
-    let report = correlate_ndjson(
-        &ebpf_raw,
-        &declared_raw,
-        &CorrelateConfig {
-            canary_paths: args.canaries,
-            denied_hosts: args.denied_hosts,
-            watch_paths: args.watch_paths,
-        },
-        monotonic_now_ns(),
-    )
-    .context("correlation failed")?;
+    let report = correlate_ndjson(&ebpf_raw, &declared_raw, &policy_spec, monotonic_now_ns())
+        .context("correlation failed")?;
 
-    if let Some(path) = &args.output {
-        let mut f = File::create(path)
-            .with_context(|| format!("failed to write findings '{}'", path.display()))?;
+    let mut chainer = SessionChainer::new();
+    if let Some(path) = &output {
+        let mut f = create_user_owned_file(path)?;
         for finding in &report.findings {
-            write_event_line(&mut f, finding, true);
+            write_chained_line(&mut f, &mut chainer, finding.as_event(), true);
         }
         f.flush()?;
     }
 
-    if args.json && args.output.is_none() {
+    if json && output.is_none() {
         let stdout = io::stdout();
         let mut lock = stdout.lock();
         for finding in &report.findings {
-            write_event_line(&mut lock, finding, true);
+            write_chained_line(&mut lock, &mut chainer, finding.as_event(), true);
         }
     } else {
         println!("InfraNerv Correlation Report");
@@ -721,6 +798,11 @@ fn run_correlate(args: CorrelateArgs) -> Result<ExitCode> {
                 .get("linked_rpc_id")
                 .map(Value::to_string)
                 .unwrap_or_else(|| "null".to_string());
+            let ambig = ev
+                .payload
+                .get("attribution_ambiguous")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let delta = ev
                 .payload
                 .get("delta_ns")
@@ -728,34 +810,46 @@ fn run_correlate(args: CorrelateArgs) -> Result<ExitCode> {
                 .and_then(|s| s.parse::<i128>().ok())
                 .map(|ns| format!("{:.3}ms", ns as f64 / 1_000_000.0))
                 .unwrap_or_else(|| "n/a".to_string());
+            let ambig_tag = if ambig { " ambiguous=true" } else { "" };
             println!(
-                "  - [{}] rule={} target={} tool={} rpc_id={} delta={} grade={:?}",
-                ev.kind, rule, target, tool, rpc_id, delta, ev.grade
+                "  - [{}] rule={} target={} tool={} rpc_id={} delta={}{} grade={:?}",
+                ev.kind, rule, target, tool, rpc_id, delta, ambig_tag, ev.grade
             );
         }
     }
 
-    if args.strict && !report.findings.is_empty() {
+    if strict && !report.findings.is_empty() {
         return Ok(ExitCode::from(2));
     }
     Ok(ExitCode::SUCCESS)
 }
 
-fn write_event_line(out: &mut impl Write, redacted: &RedactedEvent, json: bool) -> bool {
-    let ev = redacted.as_event();
+fn write_chained_line(
+    out: &mut (impl Write + ?Sized),
+    chainer: &mut SessionChainer,
+    ev: &EventEnvelope,
+    json: bool,
+) -> bool {
+    let Ok(stamped) = chainer.stamp_envelope(ev) else {
+        return false;
+    };
     let res = if json {
-        match serde_json::to_string(ev) {
+        match serde_json::to_string(&stamped) {
             Ok(line) => writeln!(out, "{line}").and_then(|()| out.flush()),
             Err(_) => return true,
         }
     } else {
-        let pid = ev.proc.as_ref().map(|p| p.pid).unwrap_or(0);
-        let digest = ev.digest_hex().unwrap_or_default();
+        let pid = stamped.proc.as_ref().map(|p| p.pid).unwrap_or(0);
+        let digest = stamped
+            .ext
+            .get(infranerv_protocol::chain::EXT_CHAIN_HASH)
+            .and_then(Value::as_str)
+            .unwrap_or("");
         let short = &digest[..digest.len().min(12)];
         writeln!(
             out,
-            "[{:>4}] {:<12} grade={:?} pid={:<6} sha256={}.. payload={}",
-            ev.seq, ev.kind, ev.grade, pid, short, ev.payload
+            "[{:>4}] {:<12} grade={:?} pid={:<6} chain={}.. payload={}",
+            stamped.seq, stamped.kind, stamped.grade, pid, short, stamped.payload
         )
     };
     res.is_ok()
