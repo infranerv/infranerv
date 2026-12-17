@@ -142,8 +142,7 @@ where
 
     let hooks: &[(&'static str, &'static str, &'static str)] = &[
         ("sched_process_exec", "sched", "sched_process_exec"),
-        ("sys_enter_openat", "syscalls", "sys_enter_openat"),
-        ("sys_enter_openat2", "syscalls", "sys_enter_openat2"),
+        ("sys_enter", "raw_syscalls", "sys_enter"),
         ("sys_enter_connect", "syscalls", "sys_enter_connect"),
     ];
 
