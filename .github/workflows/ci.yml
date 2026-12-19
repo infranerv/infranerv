@@ -3,6 +3,7 @@ name: CI
 on:
   push:
     branches: [main]
+    tags: ["v*"]
   pull_request:
 
 jobs:
@@ -19,5 +20,31 @@ jobs:
         run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Run tests
         run: cargo test --workspace
-      - name: Smoke test doctor CLI
-        run: cargo run -p infranerv-cli -- doctor --json
+      - name: Smoke test doctor and version CLI
+        run: |
+          cargo run -p infranerv-cli -- doctor --json
+          cargo run -p infranerv-cli -- version
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: Install cargo-deny
+        run: cargo install --locked cargo-deny --version 0.22.3
+      - name: Check advisories, bans, licenses, and sources
+        run: cargo deny check
+
+  ebpf-check:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rust-src
+      - name: Type-check kernel eBPF probes
+        run: |
+          cargo check \
+            --manifest-path crates/infranerv-ebpf/Cargo.toml \
+            --target bpfel-unknown-none \
+            -Z build-std=core
