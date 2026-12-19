@@ -14,7 +14,14 @@ use infranerv_protocol::chain::{SessionChainer, verify_session_ndjson};
 use infranerv_protocol::correlate::correlate_ndjson;
 use infranerv_protocol::mcp::{PolicyFinding, SessionEmitter};
 use infranerv_protocol::policy::PolicySpec;
-use infranerv_protocol::{EventEnvelope, SCHEMA_EVENT_V1};
+use std::collections::BTreeMap;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use infranerv_protocol::{
+    ActorRef, EventEnvelope, EventSource, EvidenceGrade, ProcContext, SCHEMA_EVENT_V1,
+};
+use infranerv_sensor::format_rfc3339_utc;
+use infranerv_sensor::landlock::LandlockConfig;
 use infranerv_sensor::trace::{TraceConfig, run_trace};
 use infranerv_sensor::{ProbeConfig, run_probe};
 use serde::Serialize;
@@ -41,6 +48,15 @@ struct PolicyArgs {
     /// Binary path(s) allowed to exec after a tool call without flagging undeclared_proc_exec.
     #[arg(long = "allow-exec")]
     allowed_execs: Vec<String>,
+    /// Allowed read-only path(s) when Landlock FS enforcement (--landlock) is active.
+    #[arg(long = "allow-read")]
+    allow_read: Vec<String>,
+    /// Allowed read/write path(s) when Landlock FS enforcement (--landlock) is active.
+    #[arg(long = "allow-write")]
+    allow_write: Vec<String>,
+    /// Allowed outbound TCP port(s) when --landlock-block-tcp is active (ABI v4+).
+    #[arg(long = "allow-tcp-port")]
+    allow_tcp_ports: Vec<u16>,
 }
 
 impl PolicyArgs {
@@ -56,8 +72,10 @@ impl PolicyArgs {
             denied_cidrs: self.denied_cidrs.clone(),
             watch_paths: self.watch_paths.clone(),
             allowed_execs: self.allowed_execs.clone(),
-            allow_read: Vec::new(),
-            allow_write: Vec::new(),
+            allow_read: self.allow_read.clone(),
+            allow_write: self.allow_write.clone(),
+            allow_tcp_ports: self.allow_tcp_ports.clone(),
+            allow_bind_ports: Vec::new(),
         });
         Ok(spec)
     }
@@ -129,6 +147,17 @@ enum Commands {
         /// Keep root UID/GID for the traced child instead of dropping to SUDO_UID:SUDO_GID.
         #[arg(long)]
         keep_root: bool,
+        #[command(flatten)]
+        policy: PolicyArgs,
+        /// Enforce a Landlock LSM filesystem allowlist before execve (runtime paths + exe + --allow-read/write).
+        #[arg(long)]
+        landlock: bool,
+        /// Enforce Landlock ABI v4+ outbound TCP port allowlist (denies all ports except --allow-tcp-port).
+        #[arg(long)]
+        landlock_block_tcp: bool,
+        /// Reactively freeze the session cgroup via cgroup.freeze on the first kernel-verified canary/denied-IP breach and exit 2.
+        #[arg(long)]
+        freeze_on_policy: bool,
         /// Command and arguments to trace.
         #[arg(required = true, trailing_var_arg = true, allow_hyphen_values = true)]
         command: Vec<String>,
@@ -296,14 +325,48 @@ fn try_main() -> Result<ExitCode> {
             settle_ms,
             kill_on_exit,
             keep_root,
+            policy,
+            landlock,
+            landlock_block_tcp,
+            freeze_on_policy,
             command,
         } => {
             let resolved_sid = resolve_session_id(session_id)?;
+            let policy_spec = policy.load_spec()?;
+            let landlock_cfg = if landlock || landlock_block_tcp {
+                Some(LandlockConfig {
+                    enforce_fs: landlock,
+                    include_runtime_paths: landlock,
+                    include_exe_path: landlock,
+                    allow_exec_target: None,
+                    allow_read: policy_spec.allow_read.clone(),
+                    allow_write: policy_spec.allow_write.clone(),
+                    block_tcp_connect: landlock_block_tcp,
+                    allow_tcp_ports: policy_spec.allow_tcp_ports.clone(),
+                    block_tcp_bind: false,
+                    allow_bind_ports: policy_spec.allow_bind_ports.clone(),
+                })
+            } else {
+                None
+            };
+            let freeze_policy = if freeze_on_policy {
+                let compiled = policy_spec.compile().context("invalid freeze policy")?;
+                if compiled.canary_paths.is_empty() && compiled.denied_cidrs.is_empty() {
+                    bail!(
+                        "--freeze-on-policy requires at least one --canary, --deny-cidr, IP --deny-host, or --policy rule"
+                    );
+                }
+                Some(compiled)
+            } else {
+                None
+            };
+
             let mut file_writer = match &output {
                 Some(path) => Some(BufWriter::new(create_user_owned_file(path)?)),
                 None => None,
             };
             let mut chainer = SessionChainer::new();
+            let mut last_seq: u64 = 0;
             let stdout = io::stdout();
             let cfg = TraceConfig {
                 ebpf_object,
@@ -313,9 +376,12 @@ fn try_main() -> Result<ExitCode> {
                 child_stdout_to_stderr: output.is_none() && json,
                 session_id: Some(resolved_sid),
                 keep_root,
+                landlock: landlock_cfg,
+                freeze_policy,
             };
 
             let summary = run_trace(&cfg, |redacted| {
+                last_seq = last_seq.max(redacted.as_event().seq);
                 if let Some(writer) = file_writer.as_mut() {
                     write_chained_line(writer, &mut chainer, redacted.as_event(), true)
                 } else {
@@ -323,6 +389,55 @@ fn try_main() -> Result<ExitCode> {
                 }
             })
             .context("trace session failed")?;
+
+            if let Some(fr) = &summary.freeze_event {
+                let now_secs = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let host_id = fs::read_to_string("/etc/hostname")
+                    .map(|s| s.trim().to_string())
+                    .ok()
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "unknown".to_string());
+                let freeze_env = EventEnvelope {
+                    schema: SCHEMA_EVENT_V1.to_string(),
+                    event_id: Ulid::generate(),
+                    session_id: summary.session_id,
+                    host_id,
+                    seq: last_seq.saturating_add(1),
+                    t_mono_ns: fr.triggered_at_mono_ns.to_string(),
+                    t_wall: format_rfc3339_utc(now_secs),
+                    source: EventSource::Policy,
+                    grade: EvidenceGrade::Inferred,
+                    actor: ActorRef {
+                        kind: "process".to_string(),
+                        id: format!("pid:{}", std::process::id()),
+                    },
+                    proc: Some(ProcContext {
+                        pid: summary.root_pid,
+                        ppid: std::process::id(),
+                        exe: None,
+                        cgroup: Some(format!("cgroup_id:{}", summary.cgroup_id)),
+                    }),
+                    kind: "containment.cgroup_frozen".to_string(),
+                    payload: json!({
+                        "rule": fr.rule,
+                        "target": fr.target,
+                        "triggered_by_event_id": fr.triggered_by_event_id.to_string(),
+                        "cgroup_id": fr.cgroup_id,
+                        "frozen_confirmed": fr.frozen_confirmed,
+                        "freeze_error": fr.freeze_error,
+                    }),
+                    redactions: Vec::new(),
+                    ext: BTreeMap::new(),
+                };
+                if let Some(writer) = file_writer.as_mut() {
+                    let _ = write_chained_line(writer, &mut chainer, &freeze_env, true);
+                } else {
+                    let _ = write_chained_line(&mut stdout.lock(), &mut chainer, &freeze_env, json);
+                }
+            }
 
             if let Some(mut writer) = file_writer {
                 writer.flush().context("failed to flush trace output")?;
@@ -342,6 +457,15 @@ fn try_main() -> Result<ExitCode> {
                 summary.exit_code,
                 summary.events_captured
             );
+            if let Some(fr) = &summary.freeze_event {
+                eprintln!(
+                    "containment: cgroup_frozen=true confirmed={} rule={} target={} trigger_event_id={}",
+                    fr.frozen_confirmed, fr.rule, fr.target, fr.triggered_by_event_id
+                );
+                if let Some(err) = &fr.freeze_error {
+                    eprintln!("containment error: {err}");
+                }
+            }
             if let Some(path) = output {
                 eprintln!("events written to: {}", path.display());
             }
@@ -349,6 +473,9 @@ fn try_main() -> Result<ExitCode> {
                 eprintln!("warning: {warn}");
             }
 
+            if summary.freeze_event.is_some() {
+                return Ok(ExitCode::from(2));
+            }
             let code = u8::try_from(summary.exit_code.clamp(0, 255)).unwrap_or(1);
             Ok(ExitCode::from(code))
         }

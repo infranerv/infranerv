@@ -9,10 +9,14 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use infranerv_protocol::EventEnvelope;
+use infranerv_protocol::policy::CompiledPolicy;
 use infranerv_protocol::redact::RedactedEvent;
+use serde_json::Value;
 use thiserror::Error;
 use ulid::Ulid;
 
+use crate::landlock::{LandlockConfig, apply_ruleset_fd_in_child, build_ruleset};
 use crate::{ProbeConfig, SensorError, run_probe_session};
 
 const CGROUP_V2_ROOT: &str = "/sys/fs/cgroup";
@@ -46,6 +50,19 @@ pub struct TraceConfig {
     pub child_stdout_to_stderr: bool,
     pub session_id: Option<Ulid>,
     pub keep_root: bool,
+    pub landlock: Option<LandlockConfig>,
+    pub freeze_policy: Option<CompiledPolicy>,
+}
+
+#[derive(Debug, Clone)]
+pub struct FreezeRecord {
+    pub triggered_at_mono_ns: u64,
+    pub triggered_by_event_id: Ulid,
+    pub rule: &'static str,
+    pub target: String,
+    pub cgroup_id: u64,
+    pub frozen_confirmed: bool,
+    pub freeze_error: Option<String>,
 }
 
 #[derive(Debug)]
@@ -57,6 +74,7 @@ pub struct TraceSummary {
     pub exit_code: i32,
     pub events_captured: usize,
     pub by_kind: BTreeMap<String, usize>,
+    pub freeze_event: Option<FreezeRecord>,
     pub cleanup_warning: Option<String>,
 }
 
@@ -83,12 +101,34 @@ impl CgroupGuard {
         Ok((guard, meta.ino()))
     }
 
+    fn freeze(&self) -> io::Result<bool> {
+        fs::write(self.path.join("cgroup.freeze"), b"1")?;
+        for _ in 0..20 {
+            let events = fs::read_to_string(self.path.join("cgroup.events")).unwrap_or_default();
+            if events.lines().any(|line| line.trim() == "frozen 1") {
+                return Ok(true);
+            }
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        Ok(false)
+    }
+
     fn kill_remaining(&self) -> io::Result<()> {
         let procs_path = self.path.join("cgroup.procs");
         let procs = fs::read_to_string(&procs_path).unwrap_or_default();
         if !procs.trim().is_empty() {
-            fs::write(self.path.join("cgroup.kill"), b"1")?;
-            std::thread::sleep(Duration::from_millis(20));
+            // Linux 5.14+ kills frozen tasks directly via cgroup.kill without unfreezing first.
+            if let Err(kill_err) = fs::write(self.path.join("cgroup.kill"), b"1") {
+                let _ = fs::write(self.path.join("cgroup.freeze"), b"0");
+                return Err(kill_err);
+            }
+            for _ in 0..20 {
+                let rem = fs::read_to_string(&procs_path).unwrap_or_default();
+                if rem.trim().is_empty() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
         }
         Ok(())
     }
@@ -119,6 +159,10 @@ impl CgroupGuard {
 impl Drop for CgroupGuard {
     fn drop(&mut self) {
         if !self.cleaned {
+            let procs = fs::read_to_string(self.path.join("cgroup.procs")).unwrap_or_default();
+            if !procs.trim().is_empty() && fs::write(self.path.join("cgroup.kill"), b"1").is_err() {
+                let _ = fs::write(self.path.join("cgroup.freeze"), b"0");
+            }
             let _ = fs::remove_dir(&self.path);
         }
     }
@@ -137,8 +181,32 @@ struct TraceState {
     exit_deadline: Option<Instant>,
 }
 
+fn match_freeze_trigger(
+    policy: &CompiledPolicy,
+    ev: &EventEnvelope,
+) -> Option<(&'static str, String)> {
+    match ev.kind.as_str() {
+        "file.open" => {
+            let path = ev.payload.get("path").and_then(Value::as_str)?;
+            policy.match_canary_path(path)?;
+            Some(("canary_path_access", path.to_string()))
+        }
+        "net.connect" => {
+            let dst_addr = ev.payload.get("dst_addr").and_then(Value::as_str)?;
+            policy.match_denied_ip(dst_addr)?;
+            let target = match ev.payload.get("dst_port").and_then(Value::as_u64) {
+                Some(port) => format!("{dst_addr}:{port}"),
+                None => dst_addr.to_string(),
+            };
+            Some(("denied_egress_ip", target))
+        }
+        _ => None,
+    }
+}
+
 /// Spawns `cfg.command` inside a fresh leaf cgroup v2 using direct `fork` + `O_CLOEXEC`
-/// readiness and error pipes so `cgroup_id` is filtered before `execv` fires without deadlocking.
+/// readiness and error pipes so `cgroup_id` is filtered, privileges dropped, and optional
+/// Landlock rules applied before `execve` fires without deadlocking.
 pub fn run_trace<F>(cfg: &TraceConfig, mut on_event: F) -> Result<TraceSummary, TraceError>
 where
     F: FnMut(&RedactedEvent) -> bool,
@@ -146,6 +214,21 @@ where
     if cfg.command.is_empty() {
         return Err(TraceError::EmptyCommand);
     }
+
+    let exe_path = resolve_executable(&cfg.command[0])
+        .map_err(|e| SensorError::Callback(format!("cannot resolve '{}': {e}", cfg.command[0])))?;
+
+    // Build Landlock ruleset fd in parent before creating cgroup or loading eBPF (fail-fast).
+    let mut ruleset_fd = match &cfg.landlock {
+        Some(ll_cfg) if ll_cfg.is_active() => {
+            let mut effective = ll_cfg.clone();
+            if effective.include_exe_path && effective.allow_exec_target.is_none() {
+                effective.allow_exec_target = Some(exe_path.clone());
+            }
+            build_ruleset(&effective)?
+        }
+        _ => None,
+    };
 
     let session_id = cfg.session_id.unwrap_or_else(Ulid::generate);
     let (mut cg_guard, cgroup_id) = CgroupGuard::create(session_id)?;
@@ -164,6 +247,7 @@ where
     let state: RefCell<Option<TraceState>> = RefCell::new(None);
     let mut by_kind: BTreeMap<String, usize> = BTreeMap::new();
     let mut root_pid: u32 = 0;
+    let mut freeze_event: Option<FreezeRecord> = None;
 
     let command = &cfg.command;
     let stdout_to_stderr = cfg.child_stdout_to_stderr;
@@ -172,13 +256,21 @@ where
     let events_captured = run_probe_session(
         &probe_cfg,
         || {
-            let (child_pid, go_wr, err_rd) =
-                spawn_gated_child(command, session_id, drop_ids, stdout_to_stderr)?;
+            let raw_ruleset_fd = ruleset_fd.as_ref().map_or(-1, AsRawFd::as_raw_fd);
+            let (child_pid, go_wr, err_rd) = spawn_gated_child(
+                &exe_path,
+                command,
+                session_id,
+                drop_ids,
+                raw_ruleset_fd,
+                stdout_to_stderr,
+            )?;
+            // Parent no longer needs the Landlock ruleset fd after fork().
+            drop(ruleset_fd.take());
             root_pid = u32::try_from(child_pid).unwrap_or(0);
 
             let procs_path = cg_path.join("cgroup.procs");
             if let Err(err) = fs::write(&procs_path, child_pid.to_string()) {
-                // Closing go_wr sends EOF so child aborts before execv runs.
                 drop(go_wr);
                 drop(err_rd);
                 let _ = wait_child(child_pid, false);
@@ -204,7 +296,7 @@ where
                 Ok(Some(errno)) => {
                     let _ = wait_child(child_pid, false);
                     return Err(SensorError::Callback(format!(
-                        "execve '{}' failed: {}",
+                        "child containment/execve '{}' failed: {}",
                         command[0],
                         io::Error::from_raw_os_error(errno)
                     )));
@@ -225,7 +317,34 @@ where
             Ok(())
         },
         |ev| {
-            *by_kind.entry(ev.as_event().kind.clone()).or_insert(0) += 1;
+            let raw_ev = ev.as_event();
+            *by_kind.entry(raw_ev.kind.clone()).or_insert(0) += 1;
+
+            if let Some(policy) = &cfg.freeze_policy
+                && freeze_event.is_none()
+                && let Some((rule, target)) = match_freeze_trigger(policy, raw_ev)
+            {
+                let triggered_at_mono_ns = raw_ev.t_mono_ns.parse::<u64>().unwrap_or(0);
+                let (frozen_confirmed, freeze_error) = match cg_guard.freeze() {
+                    Ok(ok) => (ok, None),
+                    Err(err) => (false, Some(err.to_string())),
+                };
+                freeze_event = Some(FreezeRecord {
+                    triggered_at_mono_ns,
+                    triggered_by_event_id: raw_ev.event_id,
+                    rule,
+                    target,
+                    cgroup_id,
+                    frozen_confirmed,
+                    freeze_error,
+                });
+                if let Some(ts) = state.borrow_mut().as_mut()
+                    && ts.exit_deadline.is_none()
+                {
+                    ts.exit_deadline = Some(Instant::now() + settle);
+                }
+            }
+
             on_event(ev)
         },
         || {
@@ -251,6 +370,14 @@ where
         },
     )?;
 
+    // Kill BEFORE blocking waitpid so a frozen cgroup terminates immediately instead of hanging.
+    let mut cleanup_warning = None;
+    if (cfg.kill_on_exit || freeze_event.is_some())
+        && let Err(err) = cg_guard.kill_remaining()
+    {
+        cleanup_warning = Some(format!("cgroup.kill failed: {err}"));
+    }
+
     let mut exit_code = 0;
     if let Some(ts) = state.into_inner() {
         if let Some(code) = ts.exit_code {
@@ -260,12 +387,6 @@ where
         }
     }
 
-    let mut cleanup_warning = None;
-    if cfg.kill_on_exit
-        && let Err(err) = cg_guard.kill_remaining()
-    {
-        cleanup_warning = Some(format!("cgroup.kill failed: {err}"));
-    }
     if let Some(msg) = cg_guard.cleanup() {
         cleanup_warning = Some(match cleanup_warning {
             Some(prev) => format!("{prev}; {msg}"),
@@ -281,6 +402,7 @@ where
         exit_code,
         events_captured,
         by_kind,
+        freeze_event,
         cleanup_warning,
     })
 }
@@ -308,13 +430,13 @@ fn resolve_sudo_ids(keep_root: bool) -> Option<DropIds> {
 }
 
 fn spawn_gated_child(
+    exe_path: &Path,
     command: &[String],
     session_id: Ulid,
     drop_ids: Option<DropIds>,
+    ruleset_fd: libc::c_int,
     stdout_to_stderr: bool,
 ) -> Result<(libc::pid_t, OwnedFd, OwnedFd), SensorError> {
-    let exe_path = resolve_executable(&command[0])
-        .map_err(|e| SensorError::Callback(format!("cannot resolve '{}': {e}", command[0])))?;
     let c_exe = CString::new(exe_path.as_os_str().as_bytes())
         .map_err(|_| SensorError::Callback("executable path contains NUL byte".into()))?;
 
@@ -374,7 +496,7 @@ fn spawn_gated_child(
         )));
     }
     if pid == 0 {
-        // SAFETY: Freshly forked child owns `pipes.go_rd` and `pipes.err_wr` and never returns.
+        // SAFETY: Freshly forked child owns `pipes.go_rd`, `pipes.err_wr`, and `ruleset_fd`, and never returns.
         unsafe {
             child_entry(
                 c_exe.as_ptr(),
@@ -382,6 +504,7 @@ fn spawn_gated_child(
                 env_ptrs.as_ptr(),
                 pipes,
                 drop_ids,
+                ruleset_fd,
                 stdout_to_stderr,
             )
         };
@@ -398,6 +521,7 @@ unsafe fn child_entry(
     envp: *const *const libc::c_char,
     pipes: ChildPipes,
     drop_ids: Option<DropIds>,
+    ruleset_fd: libc::c_int,
     stdout_to_stderr: bool,
 ) -> ! {
     unsafe {
@@ -436,8 +560,20 @@ unsafe fn child_entry(
                 let buf = errno.to_ne_bytes();
                 let _ = libc::write(pipes.err_wr, buf.as_ptr().cast::<libc::c_void>(), buf.len());
                 let _ = libc::close(pipes.err_wr);
+                if ruleset_fd >= 0 {
+                    let _ = libc::close(ruleset_fd);
+                }
                 libc::_exit(126);
             }
+        }
+
+        if ruleset_fd >= 0
+            && let Err(errno) = apply_ruleset_fd_in_child(ruleset_fd)
+        {
+            let buf = errno.to_ne_bytes();
+            let _ = libc::write(pipes.err_wr, buf.as_ptr().cast::<libc::c_void>(), buf.len());
+            let _ = libc::close(pipes.err_wr);
+            libc::_exit(126);
         }
 
         libc::execve(exe, argv, envp);

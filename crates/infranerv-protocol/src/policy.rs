@@ -20,6 +20,10 @@ pub struct PolicySpec {
     pub allow_read: Vec<String>,
     /// Reserved for Slice 1F Landlock write allowlist.
     pub allow_write: Vec<String>,
+    /// Allowed outbound TCP ports when Landlock ABI v4+ TCP enforcement is enabled.
+    pub allow_tcp_ports: Vec<u16>,
+    /// Allowed inbound TCP bind ports when Landlock ABI v4+ bind enforcement is enabled.
+    pub allow_bind_ports: Vec<u16>,
 }
 
 impl PolicySpec {
@@ -43,6 +47,8 @@ impl PolicySpec {
         self.allowed_execs.extend(other.allowed_execs);
         self.allow_read.extend(other.allow_read);
         self.allow_write.extend(other.allow_write);
+        self.allow_tcp_ports.extend(other.allow_tcp_ports);
+        self.allow_bind_ports.extend(other.allow_bind_ports);
     }
 
     pub fn compile(&self) -> Result<CompiledPolicy, ProtocolError> {
